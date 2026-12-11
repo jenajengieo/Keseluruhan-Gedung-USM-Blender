@@ -1,0 +1,3691 @@
+Foocort, parkira, dan kantin :   
+ 
+Kodenya : 
+import bpy
+import bmesh
+import math
+import os
+import sys
+import random
+from mathutils import Vector
+
+# --------------------------------------------------------------------------
+# PARAMETERS (derived from the reference photos)
+# --------------------------------------------------------------------------
+NBX, BAY_X = 6, 4.2          # bays along the long front facade
+NBY, BAY_Y = 4, 3.6          # bays in depth (end facade is 4 bays wide)
+FH = 3.0                     # storey height of the open parking decks
+NFL = 5                      # open decks (ground + 4), roof deck on top
+X = NBX * BAY_X              # 25.2 m
+Y = NBY * BAY_Y              # 14.4 m
+TOP = NFL * FH               # 15.0 m  roof-deck slab level
+SLAB_T = 0.30
+COL = 0.36                   # column section
+BLOCK_X = 9.0                # length of the enclosed top block (gabled roof)
+BLOCK_H = 3.6                # wall height of the top block
+RIDGE_H = 2.4                # roof rise above eaves
+TOWER = dict(x=1.0, y=-0.95, w=2.6, d=1.9, h=19.5)
+
+random.seed(7)
+
+# --------------------------------------------------------------------------
+# OUTPUT PATHS
+# --------------------------------------------------------------------------
+def get_output_dir():
+    if "--" in sys.argv:
+        extra = sys.argv[sys.argv.index("--") + 1:]
+        if extra:
+            return os.path.abspath(extra[0])
+    return os.path.join(os.path.expanduser("~"), "usm_foodcourt_output")
+
+OUT_DIR = get_output_dir()
+QUICK = os.environ.get("USM_QUICK", "0") == "1"
+
+# --------------------------------------------------------------------------
+# SCENE / COLLECTIONS
+# --------------------------------------------------------------------------
+def reset_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    return bpy.context.scene
+
+COLL = {}
+def make_collections(scene):
+    for n in ["01_Structure", "02_Floors", "03_Railings", "04_Stairs",
+              "05_Walls_Windows", "06_Roof", "07_Facade_Slats", "08_Signage",
+              "09_Vegetation", "10_Ground", "11_Context", "12_Cameras_Lights"]:
+        c = bpy.data.collections.new(n)
+        scene.collection.children.link(c)
+        COLL[n] = c
+
+def link_only(obj, coll):
+    for c in list(obj.users_collection):
+        c.objects.unlink(obj)
+    coll.objects.link(obj)
+
+# --------------------------------------------------------------------------
+# MATERIALS
+# --------------------------------------------------------------------------
+def hex_lin(h, a=1.0):
+    h = h.lstrip("#")
+    r, g, b = [int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    f = lambda c: c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    return (f(r), f(g), f(b), a)
+
+def set_in(node, names, value):
+    if isinstance(names, str):
+        names = [names]
+    for n in names:
+        if n in node.inputs:
+            node.inputs[n].default_value = value
+            return True
+    return False
+
+MATS = {}
+def make_mat(name, hexcol, rough=0.6, metal=0.0, noise=0.0, noise_scale=8.0,
+             dark_hex=None, bump=0.0, emission=None):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    base = hex_lin(hexcol)
+    set_in(bsdf, "Base Color", base)
+    set_in(bsdf, "Roughness", rough)
+    set_in(bsdf, "Metallic", metal)
+    if emission:
+        set_in(bsdf, ["Emission Color", "Emission"], hex_lin(emission))
+        set_in(bsdf, "Emission Strength", 1.5)
+    if noise > 0 or bump > 0:
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        nz = nt.nodes.new("ShaderNodeTexNoise")
+        nz.inputs["Scale"].default_value = noise_scale
+        nz.inputs["Detail"].default_value = 8.0
+        nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+        if noise > 0:
+            mix = nt.nodes.new("ShaderNodeMixRGB")
+            mix.inputs[0].default_value = noise
+            nt.links.new(nz.outputs["Fac"], mix.inputs[0])
+            mix.inputs[1].default_value = base
+            mix.inputs[2].default_value = hex_lin(dark_hex) if dark_hex else tuple(
+                c * 0.55 for c in base[:3]) + (1.0,)
+            nt.links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+        if bump > 0:
+            bn = nt.nodes.new("ShaderNodeBump")
+            bn.inputs["Strength"].default_value = bump
+            nt.links.new(nz.outputs["Fac"], bn.inputs["Height"])
+            nt.links.new(bn.outputs["Normal"], bsdf.inputs["Normal"])
+    MATS[name] = m
+    return m
+
+def make_materials():
+    make_mat("Frame_Brown",     "#6A2F26", 0.55, 0.35, noise=0.5, noise_scale=14, dark_hex="#4A1F19", bump=0.05)
+    make_mat("Beam_Brown",      "#5B2820", 0.55, 0.35)
+    make_mat("Wall_OffWhite",   "#E9E4D8", 0.8, 0.0, noise=0.35, noise_scale=6, dark_hex="#C9C3B5", bump=0.04)
+    make_mat("Concrete",        "#B7B3AA", 0.9, 0.0, noise=0.6, noise_scale=10, dark_hex="#8E8A82", bump=0.08)
+    make_mat("Concrete_Light",  "#CFCBC2", 0.9, 0.0, noise=0.4, noise_scale=10, dark_hex="#A9A59C", bump=0.05)
+    make_mat("Railing_White",   "#EDEDED", 0.35, 0.6)
+    make_mat("Railing_Silver",  "#C8CBCE", 0.25, 0.9)
+    make_mat("Glass_Dark",      "#0E1A20", 0.06, 0.5)
+    make_mat("Frame_Black",     "#1B1B1D", 0.5, 0.6)
+    make_mat("Roof_Brown",      "#6E2E22", 0.5, 0.55, noise=0.7, noise_scale=5, dark_hex="#3F1A12", bump=0.08)
+    make_mat("Slat_Wood",       "#5A2E22", 0.6, 0.0, noise=0.5, noise_scale=30, dark_hex="#3A1B13", bump=0.1)
+    make_mat("Sign_Brown",      "#4B2118", 0.45, 0.2)
+    make_mat("Sign_Yellow",     "#E6B422", 0.4, 0.1)
+    make_mat("Sign_Gold",       "#D9A520", 0.3, 0.7)
+    make_mat("Sign_Text",       "#F4F1EA", 0.4, 0.0)
+    make_mat("Tile_White",      "#F2F0EA", 0.35, 0.0)
+    make_mat("BreezeBlock",     "#9A9A96", 0.9, 0.0, noise=0.4, noise_scale=20, dark_hex="#6E6E6A")
+    make_mat("BreezeHole",      "#2A2A2A", 0.9, 0.0)
+    make_mat("Vine_Green",      "#4E8F2E", 0.7, 0.0, noise=0.8, noise_scale=25, dark_hex="#2B5A1A", bump=0.05)
+    make_mat("Palm_Green",      "#2F7A2A", 0.55, 0.0, noise=0.5, noise_scale=12, dark_hex="#1B4D1A")
+    make_mat("Tree_Green",      "#3F7F2B", 0.7, 0.0, noise=0.8, noise_scale=6, dark_hex="#244A18", bump=0.1)
+    make_mat("Trunk",           "#4A3626", 0.9, 0.0)
+    make_mat("Grass",           "#5C9A34", 0.9, 0.0, noise=0.7, noise_scale=15, dark_hex="#3C6B22", bump=0.1)
+    make_mat("Paving",          "#8D8B86", 0.85, 0.0, noise=0.5, noise_scale=40, dark_hex="#6E6C67", bump=0.1)
+    make_mat("Paving_Light",    "#A8A59E", 0.85, 0.0, noise=0.4, noise_scale=40, dark_hex="#8C8981", bump=0.08)
+    make_mat("Asphalt",         "#4C4C4C", 0.95, 0.0, noise=0.5, noise_scale=30, dark_hex="#363636")
+    make_mat("Water",           "#3A87B5", 0.05, 0.0)
+    make_mat("Solar_Panel",     "#13214A", 0.2, 0.6)
+    make_mat("Bike",            "#202020", 0.5, 0.4)
+    make_mat("Ctx_Cream",       "#E6D9B8", 0.8, 0.0, noise=0.3, noise_scale=6, dark_hex="#C9BC9A")
+    make_mat("Ctx_Orange",      "#C98A4B", 0.6, 0.1)
+    make_mat("Ctx_Brick",       "#9B4A36", 0.85, 0.0)
+    make_mat("Ctx_Red",         "#A8322A", 0.6, 0.0)
+    make_mat("Ctx_Green",       "#4F7F4B", 0.6, 0.0)
+    make_mat("Ctx_Roof",        "#4A2A25", 0.6, 0.2)
+    make_mat("Ctx_Dome",        "#D9923A", 0.4, 0.2)
+    make_mat("Banner",          "#2C5FA8", 0.7, 0.0)
+    make_mat("Lamp",            "#2A2A2A", 0.4, 0.8)
+
+# --------------------------------------------------------------------------
+# MESH BUILDER: accumulates many solids into ONE clean object
+# --------------------------------------------------------------------------
+def _sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+def _add(a, b): return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+def _mul(a, s): return (a[0] * s, a[1] * s, a[2] * s)
+def _cross(a, b): return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+def _len(a): return math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
+def _norm(a):
+    l = _len(a)
+    return (a[0] / l, a[1] / l, a[2] / l) if l > 1e-9 else (1, 0, 0)
+
+class MeshBuilder:
+    HEXA = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+
+    def __init__(self, name, mat, coll):
+        self.name, self.mat, self.coll = name, mat, coll
+        self.v, self.f = [], []
+
+    def _hexa(self, pts):
+        i = len(self.v)
+        self.v.extend(pts)
+        for f in self.HEXA:
+            self.f.append(tuple(i + k for k in f))
+
+    def box(self, c, s):
+        """axis-aligned box; c = centre, s = size"""
+        hx, hy, hz = s[0] / 2, s[1] / 2, s[2] / 2
+        x, y, z = c
+        self._hexa([(x - hx, y - hy, z - hz), (x + hx, y - hy, z - hz),
+                    (x + hx, y + hy, z - hz), (x - hx, y + hy, z - hz),
+                    (x - hx, y - hy, z + hz), (x + hx, y - hy, z + hz),
+                    (x + hx, y + hy, z + hz), (x - hx, y + hy, z + hz)])
+
+    def bbox(self, p0, p1):
+        """box from min corner p0 to max corner p1"""
+        self.box(((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2),
+                 (abs(p1[0] - p0[0]), abs(p1[1] - p0[1]), abs(p1[2] - p0[2])))
+
+    def beam(self, p0, p1, w, h, up=(0, 0, 1)):
+        """square-ish member running from p0 to p1 (w = side width, h = depth)"""
+        d = _norm(_sub(p1, p0))
+        s = _cross(d, up)
+        if _len(s) < 1e-6:
+            s = (1, 0, 0)
+        s = _norm(s)
+        u = _norm(_cross(s, d))
+        pts = []
+        for p in (p0, p1):
+            for sx, sz in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                pts.append(_add(_add(p, _mul(s, sx * w / 2)), _mul(u, sz * h / 2)))
+        self._hexa(pts)
+
+    def poly_xz(self, pts, y0, y1):
+        """extrude a convex polygon given in the XZ plane between y0 and y1"""
+        n = len(pts)
+        i = len(self.v)
+        for (x, z) in pts:
+            self.v.append((x, y0, z))
+        for (x, z) in pts:
+            self.v.append((x, y1, z))
+        self.f.append(tuple(i + k for k in range(n)))
+        self.f.append(tuple(i + n + k for k in reversed(range(n))))
+        for k in range(n):
+            k2 = (k + 1) % n
+            self.f.append((i + k, i + k2, i + n + k2, i + n + k))
+
+    def finish(self):
+        if not self.v:
+            return None
+        me = bpy.data.meshes.new(self.name)
+        me.from_pydata(self.v, [], self.f)
+        me.update()
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        bm.to_mesh(me)
+        bm.free()
+        ob = bpy.data.objects.new(self.name, me)
+        self.coll.objects.link(ob)
+        ob.data.materials.append(MATS[self.mat] if isinstance(self.mat, str) else self.mat)
+        return ob
+
+# --------------------------------------------------------------------------
+# REUSABLE ARCHITECTURAL FUNCTIONS
+# --------------------------------------------------------------------------
+def add_columns(coll):
+    b = MeshBuilder("Columns", "Frame_Brown", coll)
+    for i in range(NBX + 1):
+        for j in range(NBY + 1):
+            b.bbox((i * BAY_X - COL / 2, j * BAY_Y - COL / 2, 0),
+                   (i * BAY_X + COL / 2, j * BAY_Y + COL / 2, TOP))
+    # corner columns up through the enclosed block
+    for i in range(0, 3):
+        for j in (0, NBY):
+            xx = i * (BLOCK_X / 2)
+            b.bbox((xx - COL / 2, j * BAY_Y - COL / 2, TOP),
+                   (xx + COL / 2, j * BAY_Y + COL / 2, TOP + BLOCK_H))
+    b.finish()
+
+def add_beams(coll):
+    """brown primary beams under every slab, plus steel facade ribbon beams"""
+    b = MeshBuilder("Beams", "Beam_Brown", coll)
+    for lvl in range(1, NFL + 1):
+        z = lvl * FH - SLAB_T - 0.25
+        for j in range(NBY + 1):
+            b.beam((-0.2, j * BAY_Y, z), (X + 0.2, j * BAY_Y, z), 0.3, 0.5)
+        for i in range(NBX + 1):
+            b.beam((i * BAY_X, 0, z), (i * BAY_X, Y, z), 0.3, 0.5)
+    # extra diagonal-free secondary stiffeners at the roof deck level
+    b.finish()
+
+def add_slab(coll, z, mat="Concrete", name="Slab"):
+    b = MeshBuilder(name, mat, coll)
+    b.bbox((-0.25, -0.25, z - SLAB_T), (X + 0.25, Y + 0.25, z))
+    b.finish()
+
+def add_floors(coll):
+    for lvl in range(0, NFL + 1):
+        add_slab(coll, lvl * FH, "Concrete" if lvl < NFL else "Concrete_Light",
+                 name="Floor_%02d" % lvl)
+    # parking bay lines + a few parked motorbikes on decks 1-4
+    lines = MeshBuilder("Parking_Lines", "Sign_Yellow", coll)
+    bikes = MeshBuilder("Parked_Motorbikes", "Bike", coll)
+    for lvl in range(1, NFL):
+        z = lvl * FH
+        for k in range(1, 14):
+            lines.bbox((k * 1.8 - 0.04, 1.0, z + 0.003), (k * 1.8 + 0.04, 3.4, z + 0.012))
+        for _ in range(random.randint(3, 6)):
+            bx, by = random.uniform(1, X - 1), random.choice([1.6, 2.4, Y - 2.4])
+            bikes.box((bx, by, z + 0.45), (1.7, 0.5, 0.9))
+    lines.finish()
+    bikes.finish()
+
+def railing_run(b_rail, b_post, p0, p1, h=1.05, post_gap=1.1):
+    """horizontal railing run between two points (same z)"""
+    length = math.dist(p0, p1)
+    n = max(2, int(length / post_gap) + 1)
+    for k in range(n + 1):
+        t = k / n
+        p = (p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t, p0[2])
+        b_post.box((p[0], p[1], p[2] + h / 2), (0.045, 0.045, h))
+    for hh, th in ((h, 0.07), (h * 0.55, 0.035), (0.12, 0.035)):
+        b_rail.beam((p0[0], p0[1], p0[2] + hh), (p1[0], p1[1], p1[2] + hh), th, th)
+
+def add_railings(coll):
+    rl = MeshBuilder("Railings_Rails", "Railing_White", coll)
+    ps = MeshBuilder("Railings_Posts", "Railing_White", coll)
+    for lvl in range(1, NFL + 1):
+        z = lvl * FH
+        inset = 0.12
+        # front (y=0) and back (y=Y)
+        railing_run(rl, ps, (0, inset, z), (X, inset, z))
+        railing_run(rl, ps, (0, Y - inset, z), (X, Y - inset, z))
+        railing_run(rl, ps, (inset, 0, z), (inset, Y, z))
+        railing_run(rl, ps, (X - inset, 0, z), (X - inset, Y, z))
+    rl.finish()
+    ps.finish()
+
+def add_stairs(coll, coll_rail):
+    """External steel stair: two diagonal flights + landings joining floors 1 and 2"""
+    st = MeshBuilder("Stair_Frame", "Frame_Brown", coll)
+    tr = MeshBuilder("Stair_Treads", "Concrete_Light", coll)
+    hr = MeshBuilder("Stair_Handrails", "Railing_Silver", coll_rail)
+    ys, yw = -2.5, 1.6     # stair y start and width
+    flights = [(11.4, 0.0, 17.0, FH), (18.4, FH, 24.0, 2 * FH)]
+    for (x0, z0, x1, z1) in flights:
+        for yy in (ys + 0.05, ys + yw - 0.05):
+            st.beam((x0, yy, z0 - 0.1), (x1, yy, z1 - 0.1), 0.1, 0.32)
+        n = int((z1 - z0) / 0.18)
+        for k in range(n):
+            t0 = k / n
+            xx = x0 + (x1 - x0) * (t0 + 0.5 / n)
+            zz = z0 + (z1 - z0) * (t0 + 1.0 / n)
+            tr.box((xx, ys + yw / 2, zz - 0.025), ((x1 - x0) / n * 1.05, yw, 0.05))
+        # handrails along both sides
+        for yy in (ys + 0.04, ys + yw - 0.04):
+            hr.beam((x0, yy, z0 + 1.0), (x1, yy, z1 + 1.0), 0.05, 0.05)
+            hr.beam((x0, yy, z0 + 0.5), (x1, yy, z1 + 0.5), 0.03, 0.03)
+            m = int((x1 - x0) / 0.9)
+            for k in range(m + 1):
+                t = k / m
+                hr.box((x0 + (x1 - x0) * t, yy, z0 + (z1 - z0) * t + 0.5), (0.035, 0.035, 1.0))
+    # landings (bridge the gap to the floor edge at y=0)
+    for (lx0, lx1, lz) in [(17.0, 18.4, FH), (24.0, X + 0.25, 2 * FH)]:
+        tr.bbox((lx0, ys, lz - 0.1), (lx1, 0.0, lz))
+        st.bbox((lx0, ys, lz - 0.32), (lx1, 0.0, lz - 0.1))
+        for yy in (ys + 0.04,):
+            railing_run(hr, hr, (lx0, yy, lz), (lx1, yy, lz), h=1.0, post_gap=0.7)
+        railing_run(hr, hr, (lx0, ys + 0.04, lz), (lx0, -0.05, lz), h=1.0, post_gap=0.7) if lx0 > 20 else None
+        # support columns from the ground
+        for xx in (lx0 + 0.15, lx1 - 0.15):
+            for yy in (ys + 0.15,):
+                st.bbox((xx - 0.1, yy - 0.1, 0), (xx + 0.1, yy + 0.1, lz - 0.32))
+    # lower supports of flight start
+    st.bbox((11.4 - 0.1, ys, 0), (11.4 + 0.1, ys + yw, 0.25))
+    st.finish(); tr.finish(); hr.finish()
+
+def add_slat_screen(coll):
+    """diagonal timber-slat screen on the end facade (x=0) + white vertical rods"""
+    sl = MeshBuilder("Slat_Boards", "Slat_Wood", coll)
+    rd = MeshBuilder("Slat_Rods_White", "Railing_White", coll)
+    x = -0.55
+    for fl in range(NFL):
+        z0 = fl * FH
+        for row in range(5):
+            gap = 0.30
+            seg = 0.95
+            ny = int(Y / seg)
+            for k in range(ny):
+                ya, yb = k * seg + 0.05, (k + 1) * seg - 0.05
+                def zc(y):  # band rises towards the tower (y=0)
+                    t = (Y - y) / Y
+                    return z0 + 0.55 + 3.0 * t + row * gap
+                sl.beam((x, ya, zc(ya)), (x, yb, zc(yb)), 0.12, 0.2)
+        # diagonal white rail on top of band
+        rd.beam((x - 0.05, 0.1, z0 + 0.55 + 3.0 + 5 * 0.30), (x - 0.05, Y - 0.1, z0 + 0.55 + 5 * 0.30), 0.04, 0.05)
+    # vertical white rods
+    n = int(Y / 1.0)
+    for k in range(n + 1):
+        yy = k * (Y / n)
+        rd.bbox((x - 0.14, yy - 0.02, 0.0), (x - 0.10, yy + 0.02, TOP + 0.8))
+    # mounting posts behind the screen
+    sl.finish(); rd.finish()
+
+def add_walls_and_block(coll_w, coll_roof):
+    wl = MeshBuilder("Walls_White", "Wall_OffWhite", coll_w)
+    # solid white wall in the first bay of the front facade (floors 1..5)
+    wl.bbox((0.0, 0.0, FH), (BAY_X, 0.25, TOP))
+    # white wall at the end of the first bay on the back / end side stair shaft
+    # enclosed top block
+    wl.bbox((0.0, 0.0, TOP), (BLOCK_X, Y, TOP + BLOCK_H))
+    # gable triangles (front & back)
+    tri = [(0, TOP + BLOCK_H), (BLOCK_X, TOP + BLOCK_H), (BLOCK_X / 2, TOP + BLOCK_H + RIDGE_H - 0.25)]
+    wl.poly_xz(tri, 0.0, 0.3)
+    wl.poly_xz(tri, Y - 0.3, Y)
+    wl.finish()
+    # structural frame of block: brown posts and ribbon beam
+    fr = MeshBuilder("Block_Frame", "Frame_Brown", coll_w)
+    for yy in [0, Y / 2, Y]:
+        for xx in [0, BLOCK_X / 2, BLOCK_X]:
+            fr.bbox((xx - 0.12, yy - 0.12, TOP), (xx + 0.12, yy + 0.12, TOP + BLOCK_H))
+    fr.beam((0, -0.05, TOP + BLOCK_H - 0.15), (BLOCK_X, -0.05, TOP + BLOCK_H - 0.15), 0.2, 0.3)
+    fr.beam((-0.05, 0, TOP + BLOCK_H - 0.15), (-0.05, Y, TOP + BLOCK_H - 0.15), 0.2, 0.3)
+    fr.finish()
+    # glass curtain wall on end facade (x=0): 2 storey-high black-framed grid
+    gl = MeshBuilder("Windows_Glass", "Glass_Dark", coll_w)
+    fm = MeshBuilder("Windows_Frames", "Frame_Black", coll_w)
+    # end facade windows (x = -0.06)
+    gz0, gz1 = TOP + 0.5, TOP + BLOCK_H - 0.4
+    gl.bbox((-0.06, 1.0, gz0), (-0.02, Y - 1.0, gz1))
+    ncol, nrow = 10, 3
+    for c in range(ncol + 1):
+        yy = 1.0 + (Y - 2.0) * c / ncol
+        fm.bbox((-0.12, yy - 0.03, gz0), (-0.04, yy + 0.03, gz1))
+    for r in range(nrow + 1):
+        zz = gz0 + (gz1 - gz0) * r / nrow
+        fm.bbox((-0.12, 1.0, zz - 0.03), (-0.04, Y - 1.0, zz + 0.03))
+    # small square windows on lower end wall portion
+    for k in range(3):
+        gl.bbox((-0.06, 0.8 + k * 1.2, TOP + 0.9), (-0.02, 1.5 + k * 1.2, TOP + 1.6))
+    # front facade windows (y=0), second glass strip beyond the breeze-block bay
+    fx0, fx1 = 6.8, BLOCK_X - 0.4
+    gl.bbox((fx0, -0.06, gz0), (fx1, -0.02, gz1))
+    for c in range(5):
+        xx = fx0 + (fx1 - fx0) * c / 4
+        fm.bbox((xx - 0.03, -0.12, gz0), (xx + 0.03, -0.04, gz1))
+    for r in range(3):
+        zz = gz0 + (gz1 - gz0) * r / 2
+        fm.bbox((fx0, -0.12, zz - 0.03), (fx1, -0.04, zz + 0.03))
+    gl.finish(); fm.finish()
+    # breeze-block panels on the front of the block
+    bb = MeshBuilder("BreezeBlock_Panels", "BreezeBlock", coll_w)
+    bh = MeshBuilder("BreezeBlock_Holes", "BreezeHole", coll_w)
+    for (pz0, pz1) in [(TOP + 0.55, TOP + 1.85), (TOP + 2.0, TOP + 3.3)]:
+        bb.bbox((2.3, -0.12, pz0), (6.2, -0.02, pz1))
+        for ix in range(14):
+            for iz in range(5):
+                hx = 2.3 + 0.15 + ix * 0.27
+                hz = pz0 + 0.15 + iz * 0.25
+                bh.bbox((hx, -0.13, hz), (hx + 0.14, -0.115, hz + 0.14))
+    bb.finish(); bh.finish()
+
+    # ---------------- sloping brown gable roof (ridge parallel to Y) --------
+    rf = MeshBuilder("Roof_Brown_Slopes", "Roof_Brown", coll_roof)
+    ez = TOP + BLOCK_H - 0.15
+    rz = TOP + BLOCK_H + RIDGE_H
+    ov = 1.3
+    rf.beam((-ov, Y / 2, ez - 0.35), (BLOCK_X / 2, Y / 2, rz), Y + 2 * ov, 0.18)
+    rf.beam((BLOCK_X + ov, Y / 2, ez - 0.35), (BLOCK_X / 2, Y / 2, rz), Y + 2 * ov, 0.18)
+    rf.finish()
+    ridge = MeshBuilder("Roof_Ridge", "Frame_Brown", coll_roof)
+    ridge.beam((BLOCK_X / 2, -ov, rz + 0.05), (BLOCK_X / 2, Y + ov, rz + 0.05), 0.35, 0.18)
+    # fascia beams at the eaves
+    ridge.beam((-ov, -ov, ez - 0.45), (-ov, Y + ov, ez - 0.45), 0.2, 0.22)
+    ridge.beam((BLOCK_X + ov, -ov, ez - 0.45), (BLOCK_X + ov, Y + ov, ez - 0.45), 0.2, 0.22)
+    ridge.finish()
+
+def add_roof_deck(coll_roof, coll_rail):
+    """open roof deck: parapet, steel solar canopy, concrete steps and benches"""
+    c = MeshBuilder("RoofDeck_Concrete", "Concrete_Light", coll_roof)
+    # low parapet along the back and the far end
+    c.bbox((BLOCK_X, Y - 0.2, TOP), (X + 0.2, Y + 0.2, TOP + 0.9))
+    c.bbox((X - 0.2, 0, TOP), (X + 0.2, Y, TOP + 0.9))
+    # stepped seating
+    for s in range(4):
+        c.bbox((19.0 + s * 0.9, 8.5, TOP), (19.9 + s * 0.9, 12.5, TOP + 0.3 + s * 0.3))
+    # benches
+    for (bx, by) in [(12.0, 5.5), (14.5, 4.0), (16.5, 6.5), (13.0, 9.5)]:
+        c.bbox((bx, by, TOP), (bx + 1.8, by + 0.5, TOP + 0.45))
+    c.finish()
+    sc = MeshBuilder("SolarCanopy_Frame", "Frame_Black", coll_roof)
+    for (px, py) in [(14.0, 6.0), (21.0, 6.0), (14.0, 10.5), (21.0, 10.5)]:
+        sc.bbox((px - 0.07, py - 0.07, TOP), (px + 0.07, py + 0.07, TOP + 3.0))
+    sc.finish()
+    sp = MeshBuilder("SolarCanopy_Panels", "Solar_Panel", coll_roof)
+    sp.beam((14.0, 8.25, TOP + 3.05), (21.0, 8.25, TOP + 3.45), 4.9, 0.08)
+    sp.finish()
+    # planter boxes along front & back edge for palms and vines
+    pl = MeshBuilder("Planter_Boxes", "Concrete", coll_roof)
+    pl.bbox((BLOCK_X + 0.2, 0.15, TOP), (X - 0.2, 0.85, TOP + 0.65))
+    pl.bbox((BLOCK_X + 0.2, Y - 0.85, TOP), (X - 0.2, Y - 0.15, TOP + 0.65))
+    pl.bbox((0.15, 0.0, TOP), (0.85, 0.0 + 0.001, TOP + 0.05))
+    pl.finish()
+    # railing around the open part of the roof deck
+    rl = MeshBuilder("RoofDeck_Rails", "Railing_Silver", coll_rail)
+    ps = MeshBuilder("RoofDeck_Posts", "Railing_Silver", coll_rail)
+    railing_run(rl, ps, (BLOCK_X, 0.1, TOP + 0.65), (X, 0.1, TOP + 0.65), h=0.6)
+    rl.finish(); ps.finish()
+    # orange water tank (visible on the neighbour roof in the reference)
+    tank = MeshBuilder("Water_Tank", "Sign_Yellow", coll_roof)
+    tank.bbox((X - 2.5, Y - 2.5, TOP + 0.9), (X - 1.5, Y - 1.5, TOP + 2.0))
+    tank.finish()
+
+def add_signage_tower(coll):
+    t = TOWER
+    x0, x1 = t["x"] - t["w"] / 2, t["x"] + t["w"] / 2
+    y0, y1 = t["y"] - t["d"] / 2, t["y"] + t["d"] / 2
+    yf = y0  # front face
+    body = MeshBuilder("Tower_Body", "Sign_Brown", coll)
+    body.bbox((x0, y0, 0), (x1, y1, t["h"]))
+    body.finish()
+    cap = MeshBuilder("Tower_Cap", "Tile_White", coll)
+    cap.bbox((x0 - 0.15, y0 - 0.15, t["h"]), (x1 + 0.15, y1 + 0.15, t["h"] + 0.55))
+    cap.finish()
+    # yellow ornamental strips (front wide, side narrow)
+    yl = MeshBuilder("Tower_Yellow_Panels", "Sign_Yellow", coll)
+    z0, z1 = 1.4, 12.0
+    yl.bbox((x0 + 0.35, yf - 0.05, z0), (x0 + 1.35, yf, z1))
+    yl.bbox((x1, y0 + 0.3, z0 + 1.0), (x1 + 0.05, y0 + 0.75, z1 + 2.5))
+    yl.finish()
+    # brown leaf/diamond pattern on the yellow strip
+    pat = MeshBuilder("Tower_Pattern", "Sign_Brown", coll)
+    cx = x0 + 0.85
+    zz = z0 + 0.4
+    row = 0
+    while zz < z1 - 0.3:
+        for off in (-0.22, 0.22):
+            px = cx + off + (0.0 if row % 2 == 0 else 0.0)
+            pat.poly_xz([(px - 0.1, zz), (px, zz - 0.2), (px + 0.1, zz), (px, zz + 0.2)], yf - 0.07, yf - 0.05)
+        zz += 0.38
+        row += 1
+    pat.finish()
+    # emblem (gold disc with brown ring)
+    for (r, mat, off, zc) in [(0.52, "Sign_Gold", 0.06, 17.3), (0.36, "Sign_Brown", 0.09, 17.3), (0.22, "Sign_Gold", 0.12, 17.3)]:
+        bpy.ops.mesh.primitive_cylinder_add(vertices=40, radius=r, depth=0.05,
+                                            location=(t["x"], yf - off, zc), rotation=(math.pi / 2, 0, 0))
+        ob = bpy.context.view_layer.objects.active
+        ob.name = "Tower_Emblem"
+        ob.data.materials.append(MATS[mat])
+        link_only(ob, coll)
+    # lettering
+    def txt(body, z, size, mat="Sign_Text", x=None):
+        cu = bpy.data.curves.new("txt_" + body, "FONT")
+        cu.body = body
+        cu.size = size
+        cu.align_x = "CENTER"
+        cu.extrude = 0.012
+        ob = bpy.data.objects.new("Text_" + body.replace(" ", "_").replace("&", "and"), cu)
+        ob.location = (t["x"] if x is None else x, yf - 0.06, z)
+        ob.rotation_euler = (math.pi / 2, 0, 0)
+        ob.data.materials.append(MATS[mat])
+        coll.objects.link(ob)
+    txt("USM", 15.95, 0.42, "Sign_Gold")
+    txt("FOOD", 14.85, 0.62)
+    txt("COURT", 14.1, 0.38, x=t["x"] + 0.55)
+    txt("&", 13.55, 0.5, x=t["x"] - 0.55)
+    txt("PARKING", 13.3, 0.44)
+    # ground banner on the slat facade (as in the photos)
+    bn = MeshBuilder("Banner_KKN", "Banner", coll)
+    bn.bbox((5.0, -0.28, 0.75), (9.6, -0.22, 1.35))
+    bn.finish()
+
+def add_vine_strips(b, x_from, x_to, y, z_top, step, lmin, lmax, axis="x"):
+    v = x_from
+    while v < x_to:
+        L = random.uniform(lmin, lmax)
+        w = random.uniform(0.18, 0.4)
+        if axis == "x":
+            b.bbox((v - w / 2, y - 0.06, z_top - L), (v + w / 2, y + 0.06, z_top))
+        else:
+            b.bbox((y - 0.06, v - w / 2, z_top - L), (y + 0.06, v + w / 2, z_top))
+        v += step * random.uniform(0.6, 1.2)
+
+def make_palm(coll, loc, height, scale=1.0):
+    pm = MeshBuilder("Palm_Trunk", "Trunk", coll)
+    x, y, z = loc
+    pm.beam((x, y, z), (x, y, z + height), 0.1 * scale, 0.1 * scale, up=(1, 0, 0))
+    pm.finish()
+    fr = MeshBuilder("Palm_Fronds", "Palm_Green", coll)
+    top = (x, y, z + height)
+    for i in range(9):
+        a = i * 2 * math.pi / 9 + random.uniform(-0.2, 0.2)
+        L = random.uniform(1.0, 1.5) * scale
+        end = (x + math.cos(a) * L, y + math.sin(a) * L, z + height - random.uniform(0.2, 0.7) * scale)
+        mid = ((top[0] + end[0]) / 2, (top[1] + end[1]) / 2, top[2] + 0.2 * scale)
+        fr.beam(top, mid, 0.22 * scale, 0.03)
+        fr.beam(mid, end, 0.2 * scale, 0.03)
+    fr.finish()
+
+def make_tree(coll, loc, radius, trunk_h):
+    x, y, z = loc
+    tk = MeshBuilder("Tree_Trunk", "Trunk", coll)
+    tk.beam((x, y, z), (x, y, z + trunk_h), 0.35, 0.35, up=(1, 0, 0))
+    tk.finish()
+    for k in range(3):
+        ox, oy = random.uniform(-0.6, 0.6) * radius, random.uniform(-0.6, 0.6) * radius
+        r = radius * random.uniform(0.6, 0.9)
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=r,
+                                              location=(x + ox, y + oy, z + trunk_h + r * 0.7 + k * 0.5))
+        ob = bpy.context.view_layer.objects.active
+        ob.name = "Tree_Canopy"
+        ob.scale.z = 0.85
+        ob.data.materials.append(MATS["Tree_Green"])
+        for p in ob.data.polygons:
+            p.use_smooth = True
+        link_only(ob, coll)
+
+def add_vegetation(coll):
+    # heavy hanging vines on the roof-deck edge (front & back) and the end facade
+    vn = MeshBuilder("Vines_Hanging", "Vine_Green", coll)
+    add_vine_strips(vn, BLOCK_X + 0.2, X - 0.2, 0.0, TOP, 0.28, 1.3, 3.1)
+    add_vine_strips(vn, BLOCK_X + 0.2, X - 0.2, 0.0, TOP, 0.35, 0.6, 2.2)
+    add_vine_strips(vn, 0.3, Y - 0.3, -0.6, TOP, 0.3, 0.8, 2.4, axis="y")
+    add_vine_strips(vn, BLOCK_X + 0.2, X - 0.2, Y, TOP, 0.4, 0.8, 2.0)
+    # leaf mass along the top edge
+    vn.bbox((BLOCK_X, -0.15, TOP - 0.1), (X, 0.3, TOP + 0.55))
+    vn.bbox((-0.75, 0.0, TOP - 0.1), (-0.2, Y, TOP + 0.45))
+    # sparse vines on lower decks (front edge)
+    for lvl in range(1, NFL):
+        add_vine_strips(vn, 1.0, X - 1.0, 0.0, lvl * FH, 1.4, 0.3, 1.1)
+    vn.finish()
+    # palms in rooftop planters (front & back) and on the end facade planter
+    x = BLOCK_X + 0.9
+    while x < X - 0.6:
+        make_palm(coll, (x, 0.5, TOP + 0.65), random.uniform(1.4, 2.2), random.uniform(0.9, 1.15))
+        x += random.uniform(1.4, 1.9)
+    x = BLOCK_X + 1.2
+    while x < X - 0.6:
+        make_palm(coll, (x, Y - 0.5, TOP + 0.65), random.uniform(1.4, 2.0), 1.0)
+        x += random.uniform(1.8, 2.4)
+    for yy in range(1, int(Y), 2):
+        make_palm(coll, (-0.5, yy + 0.3, TOP), random.uniform(1.4, 2.0), 0.95)
+    # ground landscaping
+    for (tx, ty, r, h) in [(5.0, -8.0, 2.2, 3.0), (8.5, -11.0, 2.8, 3.3), (27.0, -8.5, 3.0, 3.2),
+                           (31.5, -6.0, 2.5, 3.0), (24.5, -14.0, 2.4, 2.8), (35.0, -12.0, 3.0, 3.4),
+                           (-6.0, -12.0, 2.6, 3.0), (30.0, 4.0, 2.6, 3.0)]:
+        make_tree(coll, (tx, ty, 0), r, h)
+    for (px, py) in [(2.0, -4.5), (4.0, -4.8), (6.5, -4.0), (10.0, -4.5), (22.0, -4.2)]:
+        make_palm(coll, (px, py, 0), random.uniform(2.2, 3.2), 1.6)
+    # low shrubs / planters at the building base
+    sb = MeshBuilder("Shrubs", "Tree_Green", coll)
+    for k in range(18):
+        sx = random.uniform(3, X - 2)
+        sb.box((sx, -3.2 + random.uniform(-0.3, 0.3), 0.3), (random.uniform(0.7, 1.3), 0.8, random.uniform(0.5, 0.9)))
+    sb.finish()
+
+def add_ground(coll):
+    g = MeshBuilder("Ground_Base", "Asphalt", coll)
+    g.bbox((-120, -120, -0.6), (160, 120, -0.3))
+    g.finish()
+    p = MeshBuilder("Courtyard_Paving", "Paving", coll)
+    p.bbox((-14, -30, -0.3), (46, 0.0, 0.0))
+    p.bbox((-14, -0.0, -0.3), (46, Y + 6, 0.0))
+    p.finish()
+    pl = MeshBuilder("Pathways", "Paving_Light", coll)
+    pl.bbox((-2.0, -30, 0), (5.0, 0.0, 0.03))          # path to tower
+    pl.bbox((10.0, -30, 0), (24.0, -6.0, 0.03))        # path to stair
+    pl.bbox((-14.0, -16.0, 0), (46.0, -14.5, 0.03))    # cross path
+    pl.finish()
+    gr = MeshBuilder("Lawn", "Grass", coll)
+    gr.bbox((5.5, -14.0, 0), (9.5, -5.5, 0.06))
+    gr.bbox((24.5, -14.0, 0), (46.0, -5.5, 0.06))
+    gr.bbox((-14.0, -14.0, 0), (-2.5, -5.5, 0.06))
+    gr.bbox((24.5, -30.0, 0), (46.0, -16.5, 0.06))
+    gr.finish()
+    w = MeshBuilder("Pond", "Water", coll)
+    w.bbox((13.0, -7.2, 0.0), (19.0, -5.4, 0.12))
+    w.finish()
+    pc = MeshBuilder("Pond_Coping", "Concrete", coll)
+    pc.bbox((12.8, -7.4, 0.0), (19.2, -7.2, 0.3)); pc.bbox((12.8, -5.4, 0.0), (19.2, -5.2, 0.3))
+    pc.bbox((12.8, -7.2, 0.0), (13.0, -5.4, 0.3)); pc.bbox((19.0, -7.2, 0.0), (19.2, -5.4, 0.3))
+    pc.finish()
+    # curved concrete seating (as in photo 3) approximated with stepped bench
+    bn = MeshBuilder("Bench_Wall", "Concrete", coll)
+    for s in range(3):
+        bn.bbox((6.0 + s * 0.3, -11.0 - s * 0.9, 0), (14.0 - s * 0.3, -10.5 - s * 0.9, 0.35 + s * 0.15))
+    bn.finish()
+    lp = MeshBuilder("Lamp_Posts", "Lamp", coll)
+    for xx in (4.0, 12.0, 20.0, 28.0):
+        lp.bbox((xx - 0.05, -9.0, 0), (xx + 0.05, -8.9, 3.4))
+        lp.bbox((xx - 0.25, -9.15, 3.4), (xx + 0.25, -8.75, 3.6))
+    lp.finish()
+
+def add_context(coll):
+    """simple massing of the neighbouring campus buildings seen in the photos"""
+    # tall building on the tower side (left in the photos)
+    b = MeshBuilder("Ctx_Tall_Cream", "Ctx_Cream", coll)
+    b.bbox((-16, -9, 0), (-3.2, 9, 31))
+    b.bbox((-16, -9, 0), (-3.2, -8.6, 31))
+    b.finish()
+    o = MeshBuilder("Ctx_Tall_OrangePanel", "Ctx_Orange", coll)
+    o.bbox((-5.8, -9.1, 3), (-3.2, -8.9, 31))
+    o.finish()
+    g = MeshBuilder("Ctx_Tall_Glass", "Glass_Dark", coll)
+    g.bbox((-3.3, -6, 5), (-3.15, 6, 29))
+    g.finish()
+    # cream block behind with brick bands and brown hip roof
+    r = MeshBuilder("Ctx_Rear_Cream", "Ctx_Cream", coll)
+    r.bbox((4, 28, 0), (34, 44, 19))
+    r.finish()
+    br = MeshBuilder("Ctx_Rear_Brick", "Ctx_Brick", coll)
+    for z in (4, 8, 12, 16):
+        br.bbox((6, 27.9, z), (32, 28.0, z + 1.2))
+    br.finish()
+    rr = MeshBuilder("Ctx_Rear_Roof", "Ctx_Roof", coll)
+    rr.poly_xz([(3, 19), (35, 19), (30, 24), (8, 24)], 27.5, 44.5)
+    rr.finish()
+    # low striped building on the right (red / green)
+    s = MeshBuilder("Ctx_Right_Block", "Ctx_Green", coll)
+    s.bbox((29, 2, 0), (42, 18, 17))
+    s.finish()
+    sr = MeshBuilder("Ctx_Right_Red_Fins", "Ctx_Red", coll)
+    for k in range(10):
+        sr.bbox((29.2 + k * 1.2, 1.8, 3), (29.6 + k * 1.2, 2.0, 14))
+    sr.finish()
+    rt = MeshBuilder("Ctx_Right_Roof", "Ctx_Roof", coll)
+    rt.poly_xz([(28, 17), (43, 17), (40, 20), (31, 20)], 1.5, 18.5)
+    rt.finish()
+    # orange-tile dome of the neighbouring mosque
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=5.0, location=(-12, 22, 6))
+    d = bpy.context.view_layer.objects.active
+    d.name = "Ctx_Mosque_Dome"
+    d.scale.z = 0.8
+    d.data.materials.append(MATS["Ctx_Dome"])
+    for p in d.data.polygons:
+        p.use_smooth = True
+    link_only(d, coll)
+    base = MeshBuilder("Ctx_Mosque_Base", "Ctx_Cream", coll)
+    base.bbox((-18, 16, 0), (-6, 28, 6))
+    base.finish()
+
+# --------------------------------------------------------------------------
+# CAMERAS, LIGHTING, RENDER
+# --------------------------------------------------------------------------
+def make_camera(name, loc, target, lens, coll, shift_y=0.0):
+    cd = bpy.data.cameras.new(name)
+    cd.lens = lens
+    cd.sensor_width = 36
+    cd.clip_end = 1000
+    cd.shift_y = shift_y
+    ob = bpy.data.objects.new(name, cd)
+    ob.location = loc
+    d = Vector(target) - Vector(loc)
+    ob.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
+    coll.objects.link(ob)
+    return ob
+
+def setup_world_and_light(scene, coll):
+    world = bpy.data.worlds.new("World")
+    scene.world = world
+    world.use_nodes = True
+    nt = world.node_tree
+    bg = nt.nodes.get("Background")
+    out = nt.nodes.get("World Output")
+    try:
+        sky = nt.nodes.new("ShaderNodeTexSky")
+        sky.sky_type = "NISHITA"
+        sky.sun_elevation = math.radians(48)
+        sky.sun_rotation = math.radians(200)
+        try:
+            sky.sun_disc = False
+        except Exception:
+            pass
+        sky.air_density = 1.1
+        sky.dust_density = 1.8
+        nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
+        bg.inputs["Strength"].default_value = 1.0
+    except Exception:
+        bg.inputs["Color"].default_value = (0.55, 0.7, 0.9, 1)
+        bg.inputs["Strength"].default_value = 1.0
+    sun_data = bpy.data.lights.new("Sun", "SUN")
+    sun_data.energy = 3.6
+    sun_data.angle = math.radians(2.5)
+    sun_data.color = (1.0, 0.93, 0.82)
+    sun = bpy.data.objects.new("Sun", sun_data)
+    sun.rotation_euler = (math.radians(52), math.radians(8), math.radians(-32))
+    coll.objects.link(sun)
+    fill = bpy.data.lights.new("Fill", "AREA")
+    fill.energy = 800
+    fill.size = 30
+    fill.color = (0.8, 0.88, 1.0)
+    fo = bpy.data.objects.new("Fill_Area", fill)
+    fo.location = (-20, -45, 25)
+    fo.rotation_euler = (math.radians(65), 0, math.radians(-25))
+    coll.objects.link(fo)
+
+def configure_render(scene):
+    """Lightweight viewport-friendly render settings for Blender 5.2.2."""
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x = 1280
+    scene.render.resolution_y = 800
+    scene.render.resolution_percentage = 60
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_depth = "8"
+    try:
+        scene.view_settings.view_transform = "AgX"
+    except Exception:
+        pass
+    try:
+        scene.view_settings.look = "None"
+    except Exception:
+        pass
+    scene.view_settings.exposure = 0.0
+
+
+# --------------------------------------------------------------------------
+# MAIN
+# --------------------------------------------------------------------------
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    scene = reset_scene()
+    make_collections(scene)
+    make_materials()
+
+    add_columns(COLL["01_Structure"])
+    add_beams(COLL["01_Structure"])
+    add_floors(COLL["02_Floors"])
+    add_railings(COLL["03_Railings"])
+    add_stairs(COLL["04_Stairs"], COLL["03_Railings"])
+    add_walls_and_block(COLL["05_Walls_Windows"], COLL["06_Roof"])
+    add_roof_deck(COLL["06_Roof"], COLL["03_Railings"])
+    add_slat_screen(COLL["07_Facade_Slats"])
+    add_signage_tower(COLL["08_Signage"])
+
+    setup_world_and_light(scene, COLL["12_Cameras_Lights"])
+    configure_render(scene)
+
+    cams = [
+        ("Cam_01_Front", (13.0, -66.0, 8.5), (12.6, 0.0, 9.5), 50, "render_01_front_perspective.png"),
+        ("Cam_02_Elevated", (-24.0, -36.0, 38.0), (12.0, 3.0, 9.0), 35, "render_02_elevated_perspective.png"),
+        ("Cam_03_EndFacade", (-42.0, -16.0, 26.0), (6.0, 5.0, 10.0), 40, "render_03_end_facade_corner.png"),
+    ]
+    cam_objs = []
+    for (n, loc, tgt, lens, fn) in cams:
+        cam_objs.append((make_camera(n, loc, tgt, lens, COLL["12_Cameras_Lights"]), fn))
+    scene.camera = cam_objs[0][0]
+
+    blend_path = os.path.join(OUT_DIR, "usm_foodcourt_parking.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+    print("Saved:", blend_path)
+
+    # Build-only mode: avoid launching multiple heavy renders immediately.
+    # The saved project contains all three cameras. Render manually with F12,
+    # or choose another camera in the Outliner/scene camera settings.
+    scene.camera = cam_objs[0][0]
+    scene.render.filepath = os.path.join(OUT_DIR, "render_01_front_perspective.png")
+    bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+    print("BUILD COMPLETE. Blender project saved:", blend_path)
+    print("Automatic rendering is disabled to prevent Blender from appearing frozen.")
+    print("Press F12 when ready to render the active camera.")
+
+if __name__ == "__main__":
+    main()
+
+
+Gerbang : 
+ 
+ 
+
+Kodenya : 
+import bpy, bmesh, math, os, sys
+from mathutils import Vector
+
+try:
+    OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    OUT_DIR = os.path.expanduser("~")
+DO_RENDER = "--render" in sys.argv
+FRONT = "--front" in sys.argv
+
+# ------------------------------------------------------------------ dimensions (m)
+PX = 6.1                    # pillar centre x
+PHW, PHD = 0.55, 0.75       # pillar body half width / half depth
+Z_PIL = 4.75                # top of pillar cornice = underside of beam
+Z_B0, Z_B1 = 4.75, 6.10     # signboard beam
+BHD = 0.68                  # beam half depth
+BLK_HW, BLK_HD = 1.20, 1.30 # central block half width / depth (protrudes front & back)
+Z_BLK1 = 7.10
+SLAB_HW, SLAB_HD = 1.70, 1.75
+BOOTH_H = 1.35              # booth half footprint
+WING_L = 2.8                # wing wall length beyond pillar
+
+# ------------------------------------------------------------------ scene prep
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+scene = bpy.context.scene
+COLL = bpy.data.collections.new("Gerbang_USM")
+scene.collection.children.link(COLL)
+
+# ------------------------------------------------------------------ materials
+def set_input(bsdf, names, value):
+    for n in names:
+        if n in bsdf.inputs:
+            bsdf.inputs[n].default_value = value
+            return
+
+def make_mat(name, color, rough=0.7, metal=0.0):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    b = m.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*color, 1.0)
+    b.inputs["Roughness"].default_value = rough
+    b.inputs["Metallic"].default_value = metal
+    return m
+
+def add_bump_noise(mat, scale, strength, distance=0.02):
+    nt = mat.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = scale
+    nz.inputs["Detail"].default_value = 8.0
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = strength
+    bp.inputs["Distance"].default_value = distance
+    nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
+
+def brick_material(name, c1, c2, mortar, scale, bw, rh, msize, rough, bump):
+    m = make_mat(name, c1, rough)
+    nt = m.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    br = nt.nodes.new("ShaderNodeTexBrick")
+    br.offset = 0.5
+    br.inputs["Color1"].default_value = (*c1, 1)
+    br.inputs["Color2"].default_value = (*c2, 1)
+    br.inputs["Mortar"].default_value = (*mortar, 1)
+    br.inputs["Scale"].default_value = scale
+    br.inputs["Mortar Size"].default_value = msize
+    br.inputs["Brick Width"].default_value = bw
+    br.inputs["Row Height"].default_value = rh
+    nt.links.new(tc.outputs["Object"], br.inputs["Vector"])
+    nt.links.new(br.outputs["Color"], bsdf.inputs["Base Color"])
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    bp.inputs["Distance"].default_value = 0.03
+    nt.links.new(br.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
+    return m
+
+M = {}
+# dark slate-like cladding (small rectangular tiles seen on the beam and block)
+M["stone"] = brick_material("Stone_Charcoal", (0.085, 0.090, 0.098), (0.055, 0.058, 0.064),
+                            (0.16, 0.16, 0.16), 1.0, 0.30, 0.15, 0.012, 0.85, 0.6)
+add_bump_noise(M["stone"], 60.0, 0.25)
+M["black"] = make_mat("Black_Paint", (0.012, 0.012, 0.014), 0.5)
+M["yellow"] = make_mat("Yellow_Paint", (0.90, 0.58, 0.02), 0.45)
+M["cream"] = make_mat("Cream_Paint", (0.80, 0.73, 0.48), 0.6)
+M["white"] = make_mat("White_Trim", (0.85, 0.84, 0.80), 0.65)
+M["concrete"] = make_mat("Concrete_Weathered", (0.52, 0.51, 0.47), 0.95)
+add_bump_noise(M["concrete"], 35.0, 0.3)
+M["tile"] = brick_material("Roof_Tile_Reddish", (0.62, 0.22, 0.13), (0.46, 0.15, 0.09),
+                           (0.12, 0.05, 0.03), 5.0, 0.4, 0.25, 0.03, 0.7, 0.5)
+M["cement"] = make_mat("Roof_Cement_Salmon", (0.58, 0.26, 0.21), 0.8)
+add_bump_noise(M["cement"], 25.0, 0.2)
+M["cap"] = make_mat("Roof_Ridge_Caps", (0.50, 0.19, 0.12), 0.55)
+M["corbel"] = make_mat("Corbel_Brown", (0.25, 0.08, 0.05), 0.6)
+M["gold"] = make_mat("Emblem_Gold", (0.85, 0.60, 0.05), 0.35, 0.6)
+M["olive"] = make_mat("Emblem_Olive", (0.30, 0.34, 0.05), 0.45)
+M["blue"] = make_mat("Sign_Blue", (0.02, 0.15, 0.60), 0.4)
+M["red"] = make_mat("Sign_Red", (0.60, 0.03, 0.03), 0.4)
+M["ac"] = make_mat("AC_Unit", (0.88, 0.88, 0.86), 0.5)
+M["screen"] = make_mat("LED_Screen", (0.05, 0.07, 0.12), 0.2)
+set_input(M["screen"].node_tree.nodes["Principled BSDF"], ["Emission Color", "Emission"], (0.16, 0.20, 0.32, 1))
+set_input(M["screen"].node_tree.nodes["Principled BSDF"], ["Emission Strength"], 1.0)
+M["letter"] = make_mat("Letter_Yellow", (1.0, 0.62, 0.0), 0.35)
+M["ground"] = make_mat("Ground_Neutral", (0.55, 0.56, 0.58), 1.0)
+
+# ------------------------------------------------------------------ geometry helpers
+_groups = {}
+def G(name, mat):
+    if name not in _groups:
+        _groups[name] = (bmesh.new(), mat)
+    return _groups[name][0]
+
+def b_prism(bm, pts, z0, z1):
+    n = len(pts)
+    bot = [bm.verts.new((x, y, z0)) for x, y in pts]
+    top = [bm.verts.new((x, y, z1)) for x, y in pts]
+    bm.faces.new(bot[::-1])
+    bm.faces.new(top)
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((bot[i], bot[j], top[j], top[i]))
+
+def b_box(bm, x0, x1, y0, y1, z0, z1):
+    xa, xb = min(x0, x1), max(x0, x1)
+    ya, yb = min(y0, y1), max(y0, y1)
+    b_prism(bm, [(xa, ya), (xb, ya), (xb, yb), (xa, yb)], z0, z1)
+
+def b_disc_y(bm, cx, cz, r, y0, y1, n=48):
+    ya, yb = min(y0, y1), max(y0, y1)
+    pts = [(cx + r * math.cos(2 * math.pi * i / n), cz + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
+    b_poly_y(bm, pts, ya, yb)
+
+def b_poly_y(bm, pts, y0, y1):
+    """Extrude an XZ polygon along Y."""
+    ya, yb = min(y0, y1), max(y0, y1)
+    f = [bm.verts.new((x, ya, z)) for x, z in pts]
+    b = [bm.verts.new((x, yb, z)) for x, z in pts]
+    bm.faces.new(f)
+    bm.faces.new(b[::-1])
+    n = len(pts)
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((f[j], f[i], b[i], b[j]))
+
+def b_beam(bm, p1, p2, r):
+    p1, p2 = Vector(p1), Vector(p2)
+    z = (p2 - p1).normalized()
+    up = Vector((0, 0, 1)) if abs(z.z) < 0.99 else Vector((1, 0, 0))
+    x = z.cross(up).normalized()
+    y = z.cross(x)
+    offs = [x * sx * r + y * sy * r for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    a = [bm.verts.new(p1 + o) for o in offs]
+    b = [bm.verts.new(p2 + o) for o in offs]
+    bm.faces.new(a[::-1]); bm.faces.new(b)
+    for i in range(4):
+        j = (i + 1) % 4
+        bm.faces.new((a[i], a[j], b[j], b[i]))
+
+def b_pyramid(bm, cx, cy, w, d, zb, h, caps=None, capr=0.07):
+    x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - d / 2, cy + d / 2
+    c = [bm.verts.new(p) for p in ((x0, y0, zb), (x1, y0, zb), (x1, y1, zb), (x0, y1, zb))]
+    apex = bm.verts.new((cx, cy, zb + h))
+    bm.faces.new(c[::-1])
+    for i in range(4):
+        bm.faces.new((c[i], c[(i + 1) % 4], apex))
+    if caps is not None:
+        for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            b_beam(caps, (p[0], p[1], zb), (cx, cy, zb + h), capr)
+
+# ------------------------------------------------------------------ build
+def wing(s, g):
+    """Curved scroll wall outside each pillar (black, cream outline, barred door on campus side)."""
+    X0 = PX + PHW
+    zi, zo, z0 = 3.0, 1.8, 0.12
+    N = 16
+    def curve(t):
+        k = t * t * (3 - 2 * t)
+        return zi - (zi - zo) * k
+    ts = [i / N for i in range(N + 1)]
+    xs = [s * (X0 + WING_L * t) for t in ts]
+    body = [(xs[0], z0)] + [(xs[i], curve(ts[i])) for i in range(N + 1)] + [(xs[-1], z0)]
+    b_poly_y(g["stone"], body, -0.25, 0.25)
+    trim = [(xs[i], curve(ts[i])) for i in range(N + 1)] + [(xs[i], curve(ts[i]) - 0.14) for i in range(N, -1, -1)]
+    b_poly_y(g["yellow"], trim, -0.29, 0.29)
+    # outer pilaster
+    xe = s * (X0 + WING_L)
+    b_box(g["cream"], xe - 0.10, xe + 0.10, -0.30, 0.30, z0, curve(1.0) - 0.14)
+    # barred door on the campus (+Y) face
+    xc = s * (X0 + 1.6)
+    b_box(g["black"], xc - 0.45, xc + 0.45, 0.25, 0.28, 0.12, 1.65)
+    for (a, b, c, d) in ((-0.5, -0.43, 0.12, 1.72), (0.43, 0.5, 0.12, 1.72), (-0.5, 0.5, 1.65, 1.72)):
+        b_box(g["cream"], xc + a, xc + b, 0.25, 0.30, c, d)
+    for o in (-0.3, -0.15, 0.0, 0.15, 0.3):
+        b_box(g["yellow"], xc + o - 0.012, xc + o + 0.012, 0.28, 0.30, 0.15, 1.62)
+
+def pillar(s, g):
+    x = s * PX
+    b_box(g["concrete"], x - 0.95, x + 0.95, -1.05, 1.05, 0.0, 0.12)
+    for z0 in (0.14, 0.40, 0.66):                       # stepped white slats at the base
+        b_box(g["white"], x - 0.85, x + 0.85, -0.95, 0.95, z0, z0 + 0.09)
+    b_box(g["black"], x - PHW, x + PHW, -PHD, PHD, 0.12, 4.40)
+    for sy in (-1, 1):                                  # yellow strips + thin white lines (both faces)
+        for o in (-0.38, 0.38):
+            b_box(g["yellow"], x + o - 0.08, x + o + 0.08, sy * PHD, sy * (PHD + 0.03), 0.95, 4.30)
+        for o in (-0.25, 0.25):
+            b_box(g["white"], x + o - 0.012, x + o + 0.012, sy * PHD, sy * (PHD + 0.04), 0.95, 4.30)
+        b_box(g["yellow"], x - PHW - 0.01, x + PHW + 0.01, sy * PHD, sy * (PHD + 0.03), 4.15, 4.28)
+    for sx in (-1, 1):                                  # side bands
+        b_box(g["yellow"], x + sx * PHW, x + sx * (PHW + 0.03), -0.30, 0.30, 0.95, 4.30)
+    # cornice: stacked white slats + brown corbels
+    b_box(g["white"], x - 0.75, x + 0.75, -0.85, 0.85, 4.32, 4.40)
+    b_box(g["white"], x - 0.85, x + 0.85, -0.95, 0.95, 4.46, 4.54)
+    b_box(g["white"], x - 0.92, x + 0.92, -1.02, 1.02, 4.58, Z_PIL)
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            b_box(g["corbel"], x + sx * 0.72 - 0.06, x + sx * 0.72 + 0.06,
+                  sy * 0.78 - 0.06, sy * 0.78 + 0.06, 4.12, 4.46)
+    wing(s, g)
+    # end block above the beam + small salmon roof
+    b_box(g["stone"], x - 0.75, x + 0.75, -BHD, BHD, Z_B1, 6.30)
+    b_box(g["white"], x - 0.90, x + 0.90, -0.95, 0.95, 6.30, 6.42)
+    b_pyramid(g["cement"], x, 0.0, 1.8, 1.9, 6.42, 0.63)
+
+def booth(g):
+    h = BOOTH_H
+    b_box(g["concrete"], -1.55, 1.55, -1.55, 1.55, 0.0, 0.12)
+    for sx in (-1, 1):
+        for sy in (-1, 1):                              # cream corner columns
+            b_box(g["cream"], sx * 1.2 - 0.14, sx * 1.2 + 0.14, sy * 1.2 - 0.14, sy * 1.2 + 0.14, 0.12, 4.55)
+        b_box(g["black"], sx * 1.2 - 0.04, sx * 1.2 + 0.04, -1.1, 1.1, 0.30, 2.70)       # side panels
+    b_box(g["black"], -1.1, 1.1, 1.16, 1.24, 0.30, 4.50)                                 # back panel
+    for z0 in (0.27, 0.53, 0.79):                                                        # front rail slats
+        b_box(g["white"], -h, h, -h - 0.03, -h + 0.05, z0, z0 + 0.07)
+    for sy in (-1, 1):
+        for z0 in (2.20, 2.58):                                                          # white bands
+            b_box(g["white"], -h, h, sy * (h + 0.03) - 0.05, sy * (h + 0.03) + 0.05, z0, z0 + 0.09)
+    # LED screen (front)
+    b_box(g["black"], -1.2, 1.2, -1.35, -1.05, 2.75, 4.50)
+    b_box(g["screen"], -1.08, 1.08, -1.362, -1.35, 2.87, 4.38)
+    # MASUK / KELUAR signs
+    for sx, mk in ((-1, "blue"), (1, "red")):
+        xc = sx * 0.65
+        b_box(g["white"], xc - 0.27, xc + 0.27, -1.30, -1.26, 1.45, 2.00)
+        b_disc_y(g[mk], xc, 1.725, 0.21, -1.30, -1.325)
+        b_box(g["white"], xc - 0.12, xc + 0.12, -1.325, -1.34, 1.70, 1.75)
+    # AC units on the campus side
+    for sx in (-1, 1):
+        b_box(g["ac"], sx * 0.5 - 0.4, sx * 0.5 + 0.4, 1.24, 1.55, 3.1, 3.55)
+    # roof slab of booth (weathered concrete top)
+    b_box(g["white"], -SLAB_HW, SLAB_HW, -SLAB_HD, SLAB_HD, 4.55, 4.70)
+    b_box(g["concrete"], -SLAB_HW, SLAB_HW, -SLAB_HD, SLAB_HD, 4.70, Z_B0)
+
+def beam_and_block(g):
+    xe = PX + 0.75
+    b_box(g["stone"], -xe, xe, -BHD, BHD, Z_B0, Z_B1)
+    b_box(g["white"], -xe, xe, -BHD - 0.03, BHD + 0.03, 5.99, Z_B1)
+    b_box(g["white"], -xe, xe, -BHD - 0.03, BHD + 0.03, Z_B0, Z_B0 + 0.08)
+    b_box(g["concrete"], -xe, xe, -BHD - 0.04, BHD + 0.04, Z_B1, Z_B1 + 0.06)
+    # central block (protrudes both sides of the beam)
+    b_box(g["stone"], -BLK_HW, BLK_HW, -BLK_HD, BLK_HD, Z_B0, Z_BLK1)
+    b_box(g["white"], -SLAB_HW, SLAB_HW, -SLAB_HD, SLAB_HD, Z_BLK1, Z_BLK1 + 0.14)
+    zr = Z_BLK1 + 0.14
+    for (x0, x1, y0, y1) in ((-SLAB_HW, SLAB_HW, -SLAB_HD, -SLAB_HD + 0.09),
+                             (-SLAB_HW, SLAB_HW, SLAB_HD - 0.09, SLAB_HD),
+                             (-SLAB_HW, -SLAB_HW + 0.09, -SLAB_HD, SLAB_HD),
+                             (SLAB_HW - 0.09, SLAB_HW, -SLAB_HD, SLAB_HD)):
+        b_box(g["white"], x0, x1, y0, y1, zr, zr + 0.10)
+    b_pyramid(g["tile"], 0.0, 0.0, 3.0, 3.0, zr, 1.05, g["cap"], 0.08)
+
+    # emblem on the front of the block: gold ring, olive field, gold disc, dark monument
+    ez, y = 6.47, -BLK_HD
+    b_disc_y(g["gold"], 0, ez, 0.50, y, y - 0.04)
+    b_disc_y(g["olive"], 0, ez, 0.42, y - 0.04, y - 0.06)
+    b_disc_y(g["gold"], 0, ez, 0.30, y - 0.06, y - 0.08)
+    b_poly_y(g["black"], [(-0.06, ez - 0.20), (0.06, ez - 0.20), (0.035, ez + 0.14), (0.0, ez + 0.24), (-0.035, ez + 0.14)],
+             y - 0.08, y - 0.10)
+    b_box(g["black"], -0.14, 0.14, y - 0.08, y - 0.10, ez - 0.22, ez - 0.17)
+
+def build():
+    g = {
+        "stone": G("Stone_Charcoal", M["stone"]), "black": G("Black_Paint", M["black"]),
+        "yellow": G("Yellow_Accents", M["yellow"]), "cream": G("Cream_Paint", M["cream"]),
+        "white": G("White_Trim", M["white"]), "concrete": G("Concrete", M["concrete"]),
+        "tile": G("Roof_Tiles", M["tile"]), "cement": G("Roof_Small", M["cement"]),
+        "cap": G("Roof_Caps", M["cap"]), "corbel": G("Corbels", M["corbel"]),
+        "gold": G("Emblem_Gold", M["gold"]), "olive": G("Emblem_Olive", M["olive"]),
+        "blue": G("Sign_Blue", M["blue"]), "red": G("Sign_Red", M["red"]),
+        "ac": G("AC_Units", M["ac"]), "screen": G("LED_Screen", M["screen"]),
+        "ground": G("Neutral_Ground", M["ground"]),
+    }
+    for s in (-1, 1):
+        pillar(s, g)
+    beam_and_block(g)
+    booth(g)
+    b_box(g["ground"], -80, 80, -80, 80, -0.40, -0.002)
+
+# ------------------------------------------------------------------ 3D lettering
+def add_text(body, size, x, y, z, target_w, name, ext=0.03):
+    cu = bpy.data.curves.new(name, 'FONT')
+    cu.body = body
+    cu.size = size
+    cu.extrude = ext
+    cu.align_x = 'CENTER'
+    cu.align_y = 'CENTER'
+    cu.materials.append(M["letter"])
+    ob = bpy.data.objects.new(name, cu)
+    COLL.objects.link(ob)
+    ob.location = (x, y, z)
+    ob.rotation_euler = (math.pi / 2, 0.0, 0.0)          # faces -Y, reads left-to-right from the street
+    bpy.context.view_layer.update()
+    w = ob.dimensions.x
+    if w > 1e-4:
+        k = target_w / w
+        ob.scale = (k, k, k)                              # uniform: keeps letter proportions
+    bpy.context.view_layer.update()
+    try:
+        bpy.ops.object.select_all(action='DESELECT')
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+        bpy.ops.object.convert(target='MESH')
+    except Exception:
+        pass
+    return ob
+
+def add_signage():
+    yb = -BHD - 0.02          # beam face
+    yk = -BLK_HD - 0.02       # block face
+    # "UNIVERSITAS" | block | "SEMARANG"  (split around the central block, as in the photo)
+    add_text("UNIVERSITAS", 1, -3.70, yb, 5.67, 3.85, "Title_L")
+    add_text("SEMARANG", 5.8, 3.70, yb, 5.67, 3.85, "Title_R")
+    # slogan: "Jembatan" | "Masa" (on the block) | "Depan Anda"
+    add_text("Jembatan", 1, -3.70, yb, 5.20, 2.10, "Slogan_1")
+    add_text("Masa", 0.4, 0.0, yk, 5.20, 1.10, "Slogan_2")
+    add_text("Depan Anda", 0.4, 3.07, yb, 5.20, 2.50, "Slogan_3")
+    add_text("USM", 0.3, 0.0, yk, 5.85, 0.60, "Label_USM")
+
+# ------------------------------------------------------------------ finalising
+def finish_groups():
+    for name, (bm, mat) in _groups.items():
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        me = bpy.data.meshes.new(name)
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(mat)
+        ob = bpy.data.objects.new(name, me)
+        COLL.objects.link(ob)
+
+def make_camera(name, loc, target, lens):
+    cd = bpy.data.cameras.new(name)
+    cd.lens = lens
+    cd.clip_end = 1000
+    cam = bpy.data.objects.new(name, cd)
+    COLL.objects.link(cam)
+    cam.location = loc
+    tg = bpy.data.objects.new(name + "_Target", None)
+    tg.location = target
+    COLL.objects.link(tg)
+    con = cam.constraints.new('TRACK_TO')
+    con.target = tg
+    con.track_axis = 'TRACK_NEGATIVE_Z'
+    con.up_axis = 'UP_Y'
+    return cam
+
+def setup_scene():
+    w = bpy.data.worlds.new("Neutral_World")
+    w.use_nodes = True
+    bg = w.node_tree.nodes["Background"]
+    bg.inputs["Color"].default_value = (0.62, 0.64, 0.68, 1.0)
+    bg.inputs["Strength"].default_value = 0.8
+    scene.world = w
+
+    sun = bpy.data.lights.new("Sun", 'SUN')
+    sun.energy = 3.2
+    sun.angle = math.radians(3)
+    sun.color = (1.0, 0.95, 0.86)
+    so = bpy.data.objects.new("Sun", sun)
+    COLL.objects.link(so)
+    d = Vector((0.5, 0.6, -0.9))
+    so.rotation_euler = d.to_track_quat('-Z', 'Y').to_euler()
+
+    cam_34 = make_camera("Camera_ThreeQuarter", (-17, -25, 11), (0, 0, 4.2), 40)
+    cam_fr = make_camera("Camera_Front", (0, -34, 4.2), (0, 0, 4.2), 50)
+    scene.camera = cam_fr if FRONT else cam_34
+
+    scene.render.engine = 'CYCLES'
+    scene.cycles.samples = 128
+    scene.cycles.use_denoising = True
+    scene.render.resolution_x = 1920
+    scene.render.resolution_y = 1280
+    scene.render.filepath = os.path.join(OUT_DIR, "gerbang_usm_render.png")
+    try:
+        scene.view_settings.view_transform = 'AgX'
+        scene.view_settings.look = 'AgX - Medium High Contrast'
+    except Exception:
+        pass
+
+build()
+finish_groups()
+add_signage()
+setup_scene()
+
+blend_path = os.path.join(OUT_DIR, "gerbang_usm.blend")
+try:
+    bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+except Exception as e:
+    print("Could not save .blend:", e)
+if DO_RENDER:
+    bpy.ops.render.render(write_still=True)
+print("USM gate model built.")
+
+gdung menara dan auditorrium :
+
+ 
+ 
+
+Kodenya : 
+# -*- coding: utf-8 -*-
+"""
+menara_usm.py
+=============
+Model 3D procedural Menara USM (Universitas Semarang) + gedung memanjang yang
+menyambung dengannya (sayap dengan ujung kaca gelap melengkung).
+
+Dibuat dengan Blender Python API (bpy) untuk Blender 4.x. Tidak memakai model
+eksternal; semua geometri dibuat dari primitive mesh (bmesh).
+
+CARA PAKAI
+----------
+1) Lewat terminal (tanpa antarmuka, langsung render PNG):
+       blender --background --python menara_usm.py
+2) Atau buka Blender > tab Scripting > Open > menara_usm.py > Run Script.
+
+HASIL
+-----
+* Scene lengkap (objek, material, kamera, cahaya) yang bisa diedit di Blender.
+* Render PNG   : menara_usm_render.png (di folder yang sama dengan script,
+                 atau folder home bila folder script tidak diketahui).
+* File .blend  : menara_usm.blend (agar model bisa dibuka & diedit kembali).
+
+ORIENTASI MODEL
+---------------
+* Sumbu Y   : memanjang bangunan. Muka depan menara (logo USM) menghadap -Y.
+* Sumbu X   : lebar bangunan. Fasad jendela sayap menghadap +X dan -X.
+* Sumbu Z   : tinggi.
+* Sayap memanjang ke arah +Y dari belakang menara dan berakhir dengan
+  fasad kaca gelap berbentuk setengah silinder.
+* Kamera utama berada di depan-kanan sehingga menara terlihat di kiri dan
+  gedung sambungan terlihat memanjang di sebelah kanannya.
+
+Semua dimensi (meter) dan opsi ada di bagian KONFIGURASI di bawah.
+"""
+
+import math
+import os
+
+import bpy
+import bmesh
+from mathutils import Vector, Euler
+
+# =============================================================================
+# KONFIGURASI
+# =============================================================================
+RENDER_ENGINE = "CYCLES"        # "CYCLES" (stabil, CPU) atau "EEVEE"
+SAMPLES = 64                    # sampel render Cycles
+RES_X, RES_Y = 1920, 1080       # resolusi render
+RENDER_CAMERAS = ["Cam_Utama"]  # tambah: "Cam_Depan", "Cam_Belakang", "Cam_Atas"
+RENDER_AFTER_BUILD = True       # False = hanya membangun model, tanpa render
+FAST_PREVIEW = True             # True = render cepat (960x540, 16 sampel)
+SAVE_BLEND = True               # simpan menara_usm.blend
+ADD_PLINTH = True               # pelat dasar tipis di bawah bangunan
+OUTPUT_DIR = None               # None = otomatis (folder script / home)
+OUTPUT_NAME = "menara_usm_render.png"
+
+# --- Dimensi bangunan (meter) ---
+FLOOR_H = 3.2                   # tinggi per lantai sayap
+TOWER_W = 16.0                  # lebar menara (sumbu X)
+TOWER_D = 12.0                  # kedalaman menara (sumbu Y)
+TOWER_H = 44.0                  # tinggi menara
+PODIUM_Z = 7.0                  # tinggi teras podium depan
+WING_HW = 7.5                   # setengah lebar sayap
+WING_Y0 = TOWER_D               # awal sayap
+WING_Y1 = 48.0                  # akhir sayap / pusat setengah silinder
+PARK_LEVELS = 3                 # lantai parkir (terbuka) di bagian bawah
+WIN_FLOORS = 7                  # lantai ber-jendela
+BAYS = 7                        # jumlah modul jendela sepanjang sayap
+WING_H = (PARK_LEVELS + WIN_FLOORS) * FLOOR_H + 2.4   # = 34.4
+CYL_R = 7.5                     # jari-jari ujung melengkung
+CYL_CX, CYL_CY = 0.0, WING_Y1
+
+ROOF_Z_TOWER = TOWER_H + 0.5
+ROOF_Z_WING = WING_H + 0.25
+
+
+# =============================================================================
+# UTILITAS
+# =============================================================================
+def hex_lin(h):
+    """Hex sRGB (#RRGGBB) -> tuple linear RGB."""
+    h = h.lstrip("#")
+    out = []
+    for i in (0, 2, 4):
+        c = int(h[i:i + 2], 16) / 255.0
+        c = c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        out.append(c)
+    return tuple(out)
+
+
+def frange(start, stop, step):
+    v = start
+    while v < stop - 1e-6:
+        yield v
+        v += step
+
+
+CUBE_FACES = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
+              (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+
+
+class MeshBuilder:
+    """Mengumpulkan banyak bentuk (box, silinder, sektor, piramida) ke dalam
+    SATU mesh dengan SATU material. Sistem pengulangan: elemen berulang
+    (jendela, kolom, panel) cukup dipanggil dalam loop."""
+
+    def __init__(self, name, mat):
+        self.name = name
+        self.mat = mat
+        self.bm = bmesh.new()
+
+    # -- primitif dasar ------------------------------------------------------
+    def _v(self, p):
+        return self.bm.verts.new(Vector(p))
+
+    def _f(self, verts):
+        try:
+            self.bm.faces.new(verts)
+        except ValueError:
+            pass
+
+    def box(self, cx, cy, cz, sx, sy, sz, rot=None):
+        rm = Euler(rot, 'XYZ').to_matrix() if rot else None
+        vs = []
+        for ix in (-1, 1):
+            for iy in (-1, 1):
+                for iz in (-1, 1):
+                    p = Vector((ix * sx / 2.0, iy * sy / 2.0, iz * sz / 2.0))
+                    if rm is not None:
+                        p = rm @ p
+                    vs.append(self._v((cx + p.x, cy + p.y, cz + p.z)))
+        for f in CUBE_FACES:
+            self._f([vs[i] for i in f])
+
+    def box_ext(self, x0, x1, y0, y1, z0, z1, rot=None):
+        xa, xb = sorted((x0, x1))
+        ya, yb = sorted((y0, y1))
+        za, zb = sorted((z0, z1))
+        self.box((xa + xb) / 2.0, (ya + yb) / 2.0, (za + zb) / 2.0,
+                 xb - xa, yb - ya, zb - za, rot)
+
+    def cyl(self, cx, cy, cz, r, depth, axis='Z', seg=24):
+        rm = None
+        if axis == 'Y':
+            rm = Euler((math.pi / 2, 0, 0), 'XYZ').to_matrix()
+        elif axis == 'X':
+            rm = Euler((0, math.pi / 2, 0), 'XYZ').to_matrix()
+        bot, top = [], []
+        for i in range(seg):
+            a = 2 * math.pi * i / seg
+            for lst, zz in ((bot, -depth / 2.0), (top, depth / 2.0)):
+                p = Vector((r * math.cos(a), r * math.sin(a), zz))
+                if rm is not None:
+                    p = rm @ p
+                lst.append(self._v((cx + p.x, cy + p.y, cz + p.z)))
+        for i in range(seg):
+            j = (i + 1) % seg
+            self._f([bot[i], bot[j], top[j], top[i]])
+        self._f(list(reversed(bot)))
+        self._f(top)
+
+    def sector(self, cx, cy, r_in, r_out, a0, a1, z0, z1, segs=36):
+        """Potongan cincin (annular sector) setebal z0..z1; sudut dalam radian
+        diukur dari sumbu +X ke arah +Y."""
+        ob, ot, ib, it = [], [], [], []
+        for i in range(segs + 1):
+            a = a0 + (a1 - a0) * i / segs
+            c, s = math.cos(a), math.sin(a)
+            ob.append(self._v((cx + r_out * c, cy + r_out * s, z0)))
+            ot.append(self._v((cx + r_out * c, cy + r_out * s, z1)))
+            ib.append(self._v((cx + r_in * c, cy + r_in * s, z0)))
+            it.append(self._v((cx + r_in * c, cy + r_in * s, z1)))
+        for i in range(segs):
+            self._f([ob[i], ob[i + 1], ot[i + 1], ot[i]])
+            self._f([ib[i], it[i], it[i + 1], ib[i + 1]])
+            self._f([ot[i], ot[i + 1], it[i + 1], it[i]])
+            self._f([ob[i], ib[i], ib[i + 1], ob[i + 1]])
+        self._f([ob[0], ot[0], it[0], ib[0]])
+        self._f([ob[segs], ib[segs], it[segs], ot[segs]])
+
+    def pyramid(self, cx, cy, z0, hx, hy, h):
+        b = [self._v((cx - hx, cy - hy, z0)), self._v((cx + hx, cy - hy, z0)),
+             self._v((cx + hx, cy + hy, z0)), self._v((cx - hx, cy + hy, z0))]
+        apex = self._v((cx, cy, z0 + h))
+        for i in range(4):
+            self._f([b[i], b[(i + 1) % 4], apex])
+        self._f(list(reversed(b)))
+
+    # -- selesai -> objek Blender -------------------------------------------
+    def finish(self, coll, root):
+        bm = self.bm
+        if len(bm.faces) == 0:
+            bm.free()
+            return None
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        me = bpy.data.meshes.new(self.name + "_mesh")
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(self.mat)
+        ob = bpy.data.objects.new(self.name, me)
+        coll.objects.link(ob)
+        ob.parent = root
+        return ob
+
+
+# =============================================================================
+# MATERIAL
+# =============================================================================
+def _principled(mat):
+    for n in mat.node_tree.nodes:
+        if n.type == 'BSDF_PRINCIPLED':
+            return n
+    return None
+
+
+def _set(node, names, value):
+    for n in names:
+        if n in node.inputs:
+            try:
+                node.inputs[n].default_value = value
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def new_mat(name, hexcol, rough=0.6, metal=0.0, spec=None,
+            emit_hex=None, emit_strength=0.0):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    col = hex_lin(hexcol)
+    mat.diffuse_color = (col[0], col[1], col[2], 1.0)
+    b = _principled(mat)
+    if b is None:
+        return mat
+    _set(b, ["Base Color"], (col[0], col[1], col[2], 1.0))
+    _set(b, ["Roughness"], rough)
+    _set(b, ["Metallic"], metal)
+    if spec is not None:
+        _set(b, ["Specular IOR Level", "Specular"], spec)
+    if emit_hex:
+        e = hex_lin(emit_hex)
+        _set(b, ["Emission Color", "Emission"], (e[0], e[1], e[2], 1.0))
+        _set(b, ["Emission Strength"], emit_strength)
+    return mat
+
+
+def add_noise_variation(mat, hex1, hex2, scale=3.0, bump=0.12):
+    """Tekstur prosedural sederhana: variasi warna + bump halus (kesan cat/beton)."""
+    try:
+        nt = mat.node_tree
+        b = _principled(mat)
+        coord = nt.nodes.new("ShaderNodeTexCoord")
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = scale
+        noise.inputs["Detail"].default_value = 8.0
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        c1, c2 = hex_lin(hex1), hex_lin(hex2)
+        ramp.color_ramp.elements[0].position = 0.35
+        ramp.color_ramp.elements[0].color = (c1[0], c1[1], c1[2], 1.0)
+        ramp.color_ramp.elements[1].position = 0.75
+        ramp.color_ramp.elements[1].color = (c2[0], c2[1], c2[2], 1.0)
+        nt.links.new(coord.outputs["Object"], noise.inputs["Vector"])
+        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], b.inputs["Base Color"])
+        bp = nt.nodes.new("ShaderNodeBump")
+        bp.inputs["Strength"].default_value = bump
+        nt.links.new(noise.outputs["Fac"], bp.inputs["Height"])
+        nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    except Exception as exc:  # tekstur hanya pemanis, jangan hentikan script
+        print("[menara_usm] tekstur dilewati:", exc)
+
+
+def create_materials():
+    M = {}
+    M["wall"] = new_mat("Mat_Dinding_Krem", "#EDE3C8", rough=0.75)
+    add_noise_variation(M["wall"], "#E6DBBE", "#F4ECD6", scale=2.5, bump=0.10)
+    M["panel"] = new_mat("Mat_Panel_Oranye", "#C27538", rough=0.45, metal=0.1)
+    M["panel_lt"] = new_mat("Mat_Panel_CokelatMuda", "#D9A06A", rough=0.45, metal=0.1)
+    M["trim"] = new_mat("Mat_Lis_Oranye", "#B8672A", rough=0.4, metal=0.2)
+    M["glass"] = new_mat("Mat_Kaca_Gelap", "#05080A", rough=0.04, metal=0.65, spec=0.9)
+    M["frame"] = new_mat("Mat_Rangka_Kaca", "#1A1A1A", rough=0.5, metal=0.5)
+    M["orn"] = new_mat("Mat_Ornamen_Gelap", "#2B1D16", rough=0.6)
+    M["batik"] = new_mat("Mat_Ornamen_Terang", "#CDBFA0", rough=0.6)
+    M["roof"] = new_mat("Mat_Atap_Cokelat", "#33201A", rough=0.55)
+    add_noise_variation(M["roof"], "#2A1812", "#46302A", scale=12.0, bump=0.2)
+    M["conc"] = new_mat("Mat_Beton_Abu", "#8E8D88", rough=0.9)
+    add_noise_variation(M["conc"], "#7E7D78", "#A09F99", scale=5.0, bump=0.15)
+    M["granite"] = new_mat("Mat_Granit_Gelap", "#3A2420", rough=0.3, metal=0.1)
+    M["metal"] = new_mat("Mat_Besi_Putih", "#D9D9D5", rough=0.4, metal=0.5)
+    M["brown"] = new_mat("Mat_Besi_Cokelat", "#5A2D22", rough=0.5, metal=0.3)
+    M["ac"] = new_mat("Mat_AC_Putih", "#EDEDED", rough=0.5)
+    M["deck"] = new_mat("Mat_Dek_Kayu", "#7A5543", rough=0.7)
+    M["pool"] = new_mat("Mat_Air_Kolam", "#12A5E8", rough=0.1, spec=0.6,
+                        emit_hex="#12A5E8", emit_strength=0.25)
+    M["pooltext"] = new_mat("Mat_Tulisan_Kolam", "#8FE3F2", rough=0.2,
+                            emit_hex="#8FE3F2", emit_strength=0.3)
+    M["tank"] = new_mat("Mat_Tandon_Biru", "#2F9BD0", rough=0.4)
+    M["blue"] = new_mat("Mat_Logo_Biru", "#1B4FB0", rough=0.4)
+    M["logo"] = new_mat("Mat_Logo_Perak", "#CFCFCF", rough=0.3, metal=0.7)
+    M["yellow"] = new_mat("Mat_Dinding_PutihTulang", "#EFEBDC", rough=0.8)
+    M["pink"] = new_mat("Mat_Pita_Merah_Muda", "#CF5A6C", rough=0.6)
+    M["redgran"] = new_mat("Mat_Granit_Merah", "#8E4A45", rough=0.3, metal=0.1)
+    M["tile"] = new_mat("Mat_Genteng_Merah", "#A8472B", rough=0.7)
+    M["wood"] = new_mat("Mat_Pintu_Kayu", "#7A3F26", rough=0.45)
+    M["marble"] = new_mat("Mat_Marmer_Krem", "#EFE8D6", rough=0.25, spec=0.6)
+    M["floor"] = new_mat("Mat_Lantai_Lobi", "#E9E6DF", rough=0.15, spec=0.7)
+    M["gold"] = new_mat("Mat_Emas_Tulisan", "#F2B705", rough=0.28, metal=0.7,
+                        emit_hex="#F2B705", emit_strength=0.25)
+    return M
+
+
+# =============================================================================
+# PEMBANGUN BAGIAN-BAGIAN BANGUNAN
+# =============================================================================
+def make_builders(M):
+    spec = [
+        ("wall", "Dinding_Krem"), ("panel", "Panel_Oranye"),
+        ("panel_lt", "Panel_CokelatMuda"), ("trim", "Lis_Oranye"),
+        ("glass", "Kaca_Gelap"), ("frame", "Rangka_Kaca"),
+        ("orn", "Ornamen_Batik_Gelap"), ("batik", "Ornamen_Batik_Terang"),
+        ("roof", "Atap_Cokelat"), ("conc", "Beton_Abu"),
+        ("granite", "Granit_Gelap"), ("metal", "Rangka_Besi_Putih"),
+        ("brown", "Tangga_Besi_Cokelat"), ("ac", "Unit_AC"),
+        ("deck", "Dek_Kayu"), ("pool", "Air_Kolam"),
+        ("tank", "Tandon_Biru"), ("blue", "Logo_Biru"),
+        ("logo", "Logo_USM"), ("gold", "Logo_Emas"),
+        ("yellow", "Sambungan_Dinding_PutihTulang"), ("pink", "Sambungan_Pita"),
+        ("redgran", "Sambungan_Granit_Merah"), ("tile", "Sambungan_Genteng"),
+        ("wood", "Pintu_Kayu_Lobi"), ("marble", "Marmer_Dinding_Lobi"),
+        ("floor", "Lantai_Lobi"),
+    ]
+    return {k: MeshBuilder(n, M[k]) for k, n in spec}
+
+
+def build_plinth(B):
+    if ADD_PLINTH:
+        B["conc"].box_ext(-10.5, 10.5, -10.5, 58.0, -0.4, 0.0)
+
+
+# ---------------------------------------------------------------- podium depan
+def build_podium(B):
+    """Area depan menara (sesuai foto lobi): dua kolom granit besar, balok
+    kanopi krem tebal, lobi tinggi dengan plafon putih organik, dinding marmer
+    krem + pintu kayu + tulisan emas, dua lift berbingkai granit, lantai
+    bermotif garis cokelat, tangga lebar, dan bak tanaman rendah."""
+    zt = PODIUM_Z
+    HALL_Z = 0.8          # lantai lobi (naik 4 anak tangga dari plaza)
+    CEIL_Z = 4.3          # plafon lobi
+    gr, wall, conc, glass = B["granite"], B["wall"], B["conc"], B["glass"]
+    hw = TOWER_W / 2
+
+    # --- dinding belakang lobi (muka menara bagian bawah) ---
+    for s in (-1, 1):
+        gr.box_ext(s * 5.6, s * hw, -0.08, 0.0, 0.0, zt)
+    gr.box_ext(-5.6, 5.6, -0.08, 0.0, CEIL_Z, zt)
+    B["marble"].box_ext(-5.6, 5.6, -0.1, 0.0, HALL_Z, CEIL_Z)
+
+    # --- pintu kayu: ganda di kiri, tunggal di kanan (foto 4) ---
+    wood, steel = B["wood"], B["metal"]
+    for (xc, wd) in ((-3.3, 2.1), (-0.5, 1.1)):
+        wood.box_ext(xc - wd / 2 - 0.1, xc + wd / 2 + 0.1, -0.2, -0.1, HALL_Z, HALL_Z + 2.7)
+        glass.box_ext(xc - wd / 2 + 0.05, xc + wd / 2 - 0.05, -0.22, -0.2,
+                      HALL_Z + 0.05, HALL_Z + 2.55)
+        for fx in (-1, 1):                       # panel kayu berbingkai
+            wood.box_ext(xc + fx * wd * 0.25 - wd * 0.2, xc + fx * wd * 0.25 + wd * 0.2,
+                         -0.25, -0.2, HALL_Z + 0.2, HALL_Z + 2.4)
+    for hx in (-3.45, -3.15, -0.2):               # handel besi
+        steel.box_ext(hx - 0.02, hx + 0.02, -0.3, -0.25, HALL_Z + 0.9, HALL_Z + 1.7)
+
+    # --- dua lift berbingkai granit gelap (foto 2) ---
+    for xc in (3.1, 5.0):
+        gr.box_ext(xc - 0.75, xc + 0.75, -0.25, -0.1, HALL_Z, HALL_Z + 2.6)
+        steel.box_ext(xc - 0.5, xc + 0.5, -0.3, -0.25, HALL_Z, HALL_Z + 2.4)
+        B["frame"].box_ext(xc - 0.01, xc + 0.01, -0.32, -0.3, HALL_Z, HALL_Z + 2.4)
+
+    # --- lantai lobi: keramik putih + garis cokelat diagonal ---
+    B["floor"].box_ext(-6.8, 6.8, -7.0, 0.0, HALL_Z - 0.06, HALL_Z)
+    for off in (-3.5, 0.5, 4.0):
+        B["deck"].box(off, -3.4, HALL_Z + 0.003, 0.5, 9.5, 0.01, rot=(0, 0, 0.42))
+    B["deck"].box_ext(-6.8, 6.8, -5.2, -4.9, HALL_Z, HALL_Z + 0.012)
+
+    # --- plafon putih organik (disk melayang di bawah balok) ---
+    for (cx, cy, r) in ((-3.5, -2.0, 1.5), (0.2, -3.2, 1.8), (3.8, -1.8, 1.4),
+                        (-1.0, -5.0, 1.4), (4.0, -5.0, 1.2)):
+        B["ac"].cyl(cx, cy, CEIL_Z - 0.08, r, 0.12, axis='Z', seg=24)
+    B["ac"].box_ext(-6.8, 6.8, -7.0, -0.1, CEIL_Z - 0.02, CEIL_Z + 0.02)
+
+    # --- kolom krem di dalam lobi ---
+    for x in (-3.4, 1.8, 3.6):
+        wall.box_ext(x - 0.45, x + 0.45, -2.3, -1.4, 0.0, CEIL_Z)
+
+    # --- dua kolom granit besar di sisi luar (foto 1) ---
+    for s in (-1, 1):
+        gr.box_ext(s * 5.65, s * 7.15, -6.95, -5.45, 0.0, 5.3)
+        gr.box_ext(s * 5.55, s * 7.25, -7.05, -5.35, 0.0, 0.5)
+        wall.box_ext(s * 5.6, s * 7.2, -7.0, -5.4, 5.3, 5.4)
+
+    # --- balok kanopi krem tebal + jalur kaca gelap di atasnya ---
+    wall.box_ext(-7.3, 7.3, -7.3, 0.4, CEIL_Z, 5.35)
+    gr.box_ext(-7.0, 7.0, -7.0, 0.0, 5.35, 6.2)
+    glass.box_ext(-6.4, 6.4, -7.06, -7.0, 5.5, 6.05)
+    for x in frange(-6.4, 6.41, 1.28):
+        B["frame"].box_ext(x - 0.03, x + 0.03, -7.09, -7.04, 5.5, 6.05)
+
+    # --- kornis, atap teras, parapet granit ---
+    wall.box_ext(-7.6, 7.6, -7.6, 0.8, 6.2, 6.9)
+    conc.box_ext(-7.4, 7.4, -7.4, 0.6, 6.9, 7.0)
+    gr.box_ext(-7.6, 7.6, -7.6, -7.3, 7.0, 7.9)
+    for s in (-1, 1):
+        gr.box_ext(s * 7.3, s * 7.6, -7.6, 0.6, 7.0, 7.8)
+    B["blue"].cyl(-6.6, -7.75, 7.45, 0.42, 0.1, axis='Y', seg=20)
+    B["gold"].cyl(6.6, -7.75, 7.45, 0.42, 0.1, axis='Y', seg=20)
+
+    # --- sisi kiri: dinding masif (sisi kanan diganti gedung sambungan) ---
+    for s in (-1,):
+        xa, xb = s * 7.6, s * 11.0
+        wall.box_ext(xa, xb, -6.0, 0.0, 0.0, 5.4)              # badan dinding
+        wall.box_ext(xa, s * 11.3, -6.3, 0.0, 5.4, 5.7)        # lis atas dinding
+        gr.box_ext(xa, xb, -6.05, -6.0, 0.0, 0.5)              # kaki dinding granit
+        # jendela gelap kecil berbingkai di muka dinding
+        B["frame"].box_ext(s * 8.4, s * 10.2, -6.06, -6.0, 2.2, 4.3)
+        glass.box_ext(s * 8.5, s * 10.1, -6.1, -6.06, 2.3, 4.2)
+        B["frame"].box_ext(s * 9.25, s * 9.35, -6.12, -6.08, 2.3, 4.2)
+        # dinding sisi luar (menghadap samping)
+        glass.box_ext(s * 11.0, s * 11.05, -4.6, -1.4, 2.3, 4.2)
+
+    # --- tangga lebar dari plaza ke lobi (4 anak tangga) ---
+    for k in range(4):
+        conc.box_ext(-5.4, 5.4, -9.4 + k * 0.6, -7.0, 0.0, 0.2 * (k + 1))
+    conc.box_ext(-7.5, 7.5, -10.5, -7.0, -0.05, 0.02)
+
+
+def build_connector(B):
+    """Gedung/ dinding sambungan di sisi KANAN menara (+X): dinding kuning,
+    dinding gable krem berbingkai gelap beratap genteng, pilar granit merah,
+    teras kaca gelap bergrid, pita merah muda + tulisan UNIVERSITAS SEMARANG."""
+    wall, yel, pink, rg = B["wall"], B["yellow"], B["pink"], B["redgran"]
+    glass, frame, conc, tile = B["glass"], B["frame"], B["conc"], B["tile"]
+    X0, X1 = 7.6, 31.5
+    Y0, Y1 = -6.0, 16.0
+    WH = 7.5                                   # tinggi dinding utama (diturunkan)
+    # badan dinding kuning + pita merah muda + lis atas
+    yel.box_ext(X0, X1, Y0, Y1, 0.0, WH)
+    pink.box_ext(X0, X1, Y0 - 0.1, Y1, WH - 0.7, WH)
+    wall.box_ext(X0, X1, Y0 - 0.25, Y1 + 0.2, WH, WH + 0.25)
+    B["granite"].box_ext(X0, X1, Y0 - 0.05, Y0, 0.0, 0.6)
+    # jendela pita di dinding kuning (lantai bawah)
+    for x in frange(9.5, 18.0, 2.4):
+        glass.box_ext(x, x + 1.4, Y0 - 0.08, Y0 - 0.04, 1.4, 3.2)
+    # --- dinding gable krem berbingkai gelap + atap genteng ---
+    gx0, gx1, gxm, gz0, gzp = 8.0, 17.0, 12.5, WH + 0.25, 11.5
+    gy0, gy1 = -4.5, 8.0
+    pts = [(gx0, gz0), (gx1, gz0), (gxm, gzp)]
+    bm = wall
+    vf = [bm._v((x, gy0, z)) for x, z in pts]
+    vb = [bm._v((x, gy1, z)) for x, z in pts]
+    bm._f(vf)
+    bm._f(list(reversed(vb)))
+    for i in range(3):
+        j = (i + 1) % 3
+        bm._f([vf[i], vf[j], vb[j], vb[i]])
+    ang = math.atan2(gzp - gz0, gxm - gx0)
+    ln = math.hypot(gxm - gx0, gzp - gz0) + 0.6
+    cy = (gy0 + gy1) / 2.0
+    for sgn, xc in ((-1, (gx0 + gxm) / 2.0), (1, (gxm + gx1) / 2.0)):
+        zc = (gz0 + gzp) / 2.0 + 0.12
+        tile.box(xc, cy, zc + 0.05, ln, gy1 - gy0 + 1.0, 0.22, rot=(0, sgn * ang, 0))
+        # bingkai gelap miring mengikuti tepi gable
+        frame.box(xc, gy0 - 0.03, zc - 0.55, ln - 1.4, 0.05, 0.14, rot=(0, sgn * ang, 0))
+    frame.box_ext(gx0 + 0.7, gx1 - 0.7, gy0 - 0.06, gy0 - 0.02, gz0 + 0.35, gz0 + 0.5)
+    for x in (9.7, 11.1, 12.5, 13.9, 15.3):
+        top = gz0 + (gzp - gz0) * (1.0 - abs(x - gxm) / (gxm - gx0)) - 1.0
+        if top > gz0 + 0.8:
+            frame.box_ext(x - 0.06, x + 0.06, gy0 - 0.06, gy0 - 0.02, gz0 + 0.4, top)
+    # --- pilar granit merah tinggi + teras kaca gelap bergrid ---
+    px0, px1 = 17.5, 20.2
+    rg.box_ext(px0, px1, Y0 - 0.6, -3.6, 0.0, 14.2)
+    rg.box_ext(29.2, 31.5, Y0 - 0.6, -3.6, 0.0, 14.2)
+    # kotak teras (krem) menonjol + kaca gelap + mullion
+    wall.box_ext(20.2, 29.2, -7.4, -4.0, 5.4, 13.4)
+    glass.box_ext(20.8, 28.6, -7.46, -7.4, 5.9, 9.9)
+    for x in frange(20.8, 28.61, 1.3):
+        frame.box_ext(x - 0.04, x + 0.04, -7.5, -7.44, 5.9, 9.9)
+    for z in frange(5.9, 9.91, 1.0):
+        frame.box_ext(20.8, 28.6, -7.5, -7.44, z - 0.04, z + 0.04)
+    # pita merah muda di atas teras + tulisan
+    pink.box_ext(17.5, 31.5, -7.6, -3.6, 13.4, 14.2)
+    wall.box_ext(17.3, 31.7, -7.8, -3.4, 14.2, 14.45)
+    # kanopi datar + pintu masuk gelap di bawah
+    conc.box_ext(20.2, 29.2, -9.0, -4.0, 4.7, 5.1)
+    glass.box_ext(21.0, 28.4, Y0 - 0.1, Y0 - 0.05, 0.6, 4.4)
+    for x in (21.2, 28.2):
+        B["granite"].box_ext(x - 0.3, x + 0.3, -8.6, -8.0, 0.0, 4.7)
+
+
+# ---------------------------------------------------------------------- menara
+def build_tower(B):
+    hw, D, H = TOWER_W / 2, TOWER_D, TOWER_H
+    zf0, zf1 = PODIUM_Z + 0.6, H - 0.9
+    wall, panel, panel_lt = B["wall"], B["panel"], B["panel_lt"]
+    glass, frame, trim = B["glass"], B["frame"], B["trim"]
+    orn, batik = B["orn"], B["batik"]
+
+    # badan utama + kornis + atap
+    wall.box_ext(-hw, hw, 0.0, D, 0.0, H)
+    wall.box_ext(-hw - 0.4, hw + 0.4, -0.4, D + 0.4, H - 0.9, H + 0.4)
+    B["conc"].box_ext(-hw - 0.3, hw + 0.3, -0.3, D + 0.3, H + 0.4, H + 0.5)
+
+    # pilaster krem (luar & tengah) + lis horizontal tiap lantai
+    for s in (-1, 1):
+        wall.box_ext(s * 6.9, s * 8.0, -0.4, 0.0, PODIUM_Z, H - 0.9)
+        wall.box_ext(s * 4.6, s * 5.5, -0.3, 0.0, PODIUM_Z, H - 0.9)
+        for z in frange(PODIUM_Z + 3.5, H - 1.0, 3.5):
+            wall.box_ext(s * 6.8, s * 8.1, -0.48, 0.0, z, z + 0.12)
+            wall.box_ext(s * 4.5, s * 5.6, -0.38, 0.0, z, z + 0.10)
+
+    # panel fasad oranye + ubin cokelat muda (pola papan catur)
+    tile_h = 1.65
+    for s in (-1, 1):
+        panel.box_ext(s * 1.9, s * 4.6, -0.6, 0.0, zf0, zf1)
+        rows = int((zf1 - zf0) / tile_h)
+        for r in range(rows):
+            for c in range(2):
+                if (r + c) % 2 == 0:
+                    xa = 1.9 + c * 1.35
+                    panel_lt.box_ext(s * (xa + 0.03), s * (xa + 1.32), -0.62, -0.6,
+                                     zf0 + r * tile_h + 0.03,
+                                     zf0 + (r + 1) * tile_h - 0.03)
+
+    # kaca tengah tinggi (gelap) + bingkai oranye + kisi
+    gz0, gz1 = zf0 + 1.4, zf1
+    trim.box_ext(-1.55, 1.55, -0.68, -0.58, gz0 - 0.1, gz1 + 0.1)
+    glass.box_ext(-1.4, 1.4, -0.74, -0.68, gz0, gz1)
+    for x in (-0.7, 0.0, 0.7):
+        frame.box_ext(x - 0.03, x + 0.03, -0.77, -0.7, gz0, gz1)
+    for z in frange(gz0, gz1, 1.1):
+        frame.box_ext(-1.4, 1.4, -0.77, -0.7, z - 0.03, z + 0.03)
+
+    # ornamen batik di sisi kaca utama (alas gelap + belah ketupat terang)
+    for s in (-1, 1):
+        xc = s * 1.65
+        orn.box_ext(xc - 0.25, xc + 0.25, -0.64, -0.56, zf0 + 1.2, zf1)
+        for z in frange(zf0 + 1.5, zf1 - 0.3, 0.55):
+            batik.box(xc, -0.66, z, 0.30, 0.04, 0.30, rot=(0, math.pi / 4, 0))
+            batik.box(xc - 0.20, -0.66, z + 0.275, 0.07, 0.04, 0.07, rot=(0, math.pi / 4, 0))
+            batik.box(xc + 0.20, -0.66, z + 0.275, 0.07, 0.04, 0.07, rot=(0, math.pi / 4, 0))
+
+    # celah kaca vertikal di kiri-kanan (bingkai oranye)
+    for s in (-1, 1):
+        xc = s * 6.2
+        trim.box_ext(xc - 0.68, xc + 0.68, -0.22, 0.0, gz0 - 0.1, gz1 + 0.1)
+        glass.box_ext(xc - 0.52, xc + 0.52, -0.28, -0.22, gz0, gz1)
+        for z in frange(gz0, gz1, 1.65):
+            frame.box_ext(xc - 0.52, xc + 0.52, -0.3, -0.26, z - 0.02, z + 0.02)
+
+    # logo USM di tengah atas kaca utama
+    B["logo"].cyl(0.0, -0.78, 37.6, 1.75, 0.16, axis='Y', seg=32)
+    B["frame"].cyl(0.0, -0.88, 37.6, 1.35, 0.08, axis='Y', seg=32)
+    B["logo"].box(0.0, -0.95, 37.6, 1.15, 0.05, 1.15, rot=(0, math.pi / 4, 0))
+    B["frame"].box(0.0, -0.99, 37.6, 0.55, 0.05, 0.55, rot=(0, math.pi / 4, 0))
+
+    # sisi samping menara: celah kaca + pilaster bertingkat
+    for s in (-1, 1):
+        xf = s * hw
+        for yc in (2.3, 6.0, 9.7):
+            trim.box_ext(xf, xf + s * 0.15, yc - 0.68, yc + 0.68, gz0 - 0.1, gz1 + 0.1)
+            glass.box_ext(xf + s * 0.1, xf + s * 0.2, yc - 0.52, yc + 0.52, gz0, gz1)
+            for z in frange(gz0, gz1, 1.65):
+                frame.box_ext(xf + s * 0.19, xf + s * 0.23, yc - 0.52, yc + 0.52,
+                              z - 0.02, z + 0.02)
+        for yp in (0.45, 4.15, 7.85, 11.55):
+            wall.box_ext(xf, xf + s * 0.3, yp - 0.45, yp + 0.45, PODIUM_Z, H - 0.9)
+        for z in frange(PODIUM_Z + 3.5, H - 1.0, 3.5):
+            wall.box_ext(xf, xf + s * 0.36, 0.0, D, z, z + 0.12)
+
+
+def build_tower_roof(B):
+    rz = ROOF_Z_TOWER
+    wall, glass, conc = B["wall"], B["glass"], B["conc"]
+    # paviliun beratap limas cokelat (belakang-kiri atap menara)
+    wall.box_ext(-7.0, -0.8, 5.0, 11.2, rz, rz + 2.6)
+    for x in (-5.8, -3.9, -2.0):
+        glass.box_ext(x - 0.5, x + 0.5, 4.94, 5.0, rz + 0.6, rz + 2.0)
+    B["roof"].pyramid(-3.9, 8.1, rz + 2.6, 4.2, 4.2, 4.0)
+    # rumah tangga/lift di kanan-belakang
+    wall.box_ext(2.2, 7.8, 5.5, 11.5, rz, rz + 4.0)
+    conc.box_ext(2.0, 8.0, 5.3, 11.7, rz + 4.0, rz + 4.2)
+    glass.box_ext(2.9, 3.9, 5.44, 5.5, rz, rz + 2.2)
+    # unit AC & antena
+    for i in range(3):
+        B["ac"].box_ext(-0.55, 0.25, 4.9 + i * 1.1, 5.7 + i * 1.1, rz, rz + 0.7)
+    B["metal"].cyl(6.8, 10.6, rz + 4.2 + 4.5, 0.05, 9.0, axis='Z', seg=8)
+    # kaki penyangga tulisan "MENARA USM" di tepi depan atap
+    for x in frange(-6.5, 6.6, 2.6):
+        B["metal"].box_ext(x - 0.06, x + 0.06, 0.4, 0.52, rz, rz + 1.5)
+    B["metal"].box_ext(-6.8, 6.8, 0.4, 0.52, rz + 1.4, rz + 1.5)
+
+
+# ---------------------------------------------------------------------- sayap
+def build_wing(B):
+    hw, y0, y1, H = WING_HW, WING_Y0, WING_Y1, WING_H
+    wall, glass, frame, ac = B["wall"], B["glass"], B["frame"], B["ac"]
+    levels = PARK_LEVELS + WIN_FLOORS
+    bw = (y1 - y0) / BAYS
+
+    wall.box_ext(-hw, hw, y0 - 0.2, y1, 0.0, H)
+    # kornis atap
+    wall.box_ext(-hw - 0.35, hw + 0.35, y0, y1, H - 0.3, H + 0.25)
+
+    for s in (-1, 1):
+        xf = s * hw
+        # kolom/pilaster antar modul
+        for i in range(BAYS + 1):
+            yb = y0 + i * bw
+            wall.box_ext(xf, xf + s * 0.28, yb - 0.3, yb + 0.3, 0.0, H - 0.3)
+        # pelat lantai / lis horizontal menonjol
+        for k in range(1, levels + 1):
+            z = k * FLOOR_H
+            wall.box_ext(xf, xf + s * 0.55, y0, y1, z - 0.18, z + 0.14)
+            wall.box_ext(xf + s * 0.46, xf + s * 0.55, y0, y1, z + 0.14, z + 0.28)
+        # lantai parkir: bukaan gelap lebar
+        for lvl in range(PARK_LEVELS):
+            zb = lvl * FLOOR_H
+            for i in range(BAYS):
+                yc = y0 + (i + 0.5) * bw
+                glass.box_ext(xf, xf + s * 0.05, yc - bw * 0.38, yc + bw * 0.38,
+                              zb + 0.5, zb + 2.4)
+        # lantai ber-jendela: sepasang jendela gelap per modul, berulang
+        for f in range(WIN_FLOORS):
+            zb = PARK_LEVELS * FLOOR_H + f * FLOOR_H
+            for i in range(BAYS):
+                yc = y0 + (i + 0.5) * bw
+                frame.box_ext(xf, xf + s * 0.07, yc - 1.5, yc + 1.5, zb + 0.85, zb + 2.45)
+                for dy in (-0.72, 0.72):
+                    glass.box_ext(xf + s * 0.05, xf + s * 0.1,
+                                  yc + dy - 0.62, yc + dy + 0.62, zb + 0.95, zb + 2.35)
+                wall.box_ext(xf, xf + s * 0.18, yc - 1.6, yc + 1.6, zb + 0.75, zb + 0.85)
+                if (i + f) % 2 == 0:       # unit AC di atas lis lantai
+                    ac.box_ext(xf + s * 0.05, xf + s * 0.5, yc + 1.55, yc + 2.2,
+                               zb + 0.14, zb + 0.75)
+        # pita jendela atas (lantai parapet)
+        zp = levels * FLOOR_H
+        for i in range(BAYS):
+            if i % 2 == 1:
+                yc = y0 + (i + 0.5) * bw
+                glass.box_ext(xf, xf + s * 0.05, yc - 1.4, yc + 1.4, zp + 0.9, zp + 1.5)
+
+
+def build_exit_stair(B, yc=29.0):
+    """Tangga darurat besi cokelat di sisi +X sayap."""
+    x0 = WING_HW + 0.8
+    x1 = x0 + 2.2
+    br = B["brown"]
+    top = 4 * FLOOR_H
+    for xx in (x0, x1):
+        for yy in (yc - 1.6, yc + 1.6):
+            br.box_ext(xx - 0.08, xx + 0.08, yy - 0.08, yy + 0.08, 0.0, top + 3.0)
+    for k in range(1, 5):
+        z = k * FLOOR_H
+        br.box_ext(x0, x1, yc - 1.6, yc - 0.3, z - 0.07, z + 0.07)
+        br.box_ext(WING_HW + 0.5, x0, yc - 1.0, yc - 0.4, z - 0.07, z + 0.07)
+        ang = math.atan2(FLOOR_H, 2.9)
+        sgn = 1 if k % 2 else -1
+        br.box(x0 + 1.1, yc + 0.2, z - FLOOR_H / 2.0, 1.0, 3.2, 0.12,
+               rot=(sgn * ang, 0, 0))
+        for xx in (x0, x1):
+            br.box(xx, yc + 0.2, z - FLOOR_H / 2.0 + 0.55, 0.05, 3.2, 0.05,
+                   rot=(sgn * ang, 0, 0))
+    br.box_ext(x0 - 0.3, x1 + 0.3, yc - 1.9, yc + 1.9, top + 3.0, top + 3.15)
+
+
+def build_wing_roof(B):
+    rz = ROOF_Z_WING
+    y0, y1 = WING_Y0, WING_Y1
+    # dek teras
+    B["conc"].box_ext(-7.2, 7.2, y0 + 0.3, 24.5, rz - 0.02, rz + 0.04)
+    B["deck"].box_ext(-7.2, 7.2, 24.5, y1, rz - 0.02, rz + 0.04)
+    # tribun amfiteater (berundak)
+    for k in range(5):
+        B["conc"].box_ext(-4.5, 4.5, 14.2, 14.2 + (5 - k) * 1.0, rz, rz + 0.3 * (k + 1))
+    # kolam renang
+    px0, px1, py0, py1 = -4.6, 4.6, 26.0, 42.6
+    B["pool"].box_ext(px0 + 0.4, px1 - 0.4, py0 + 0.4, py1 - 0.4, rz, rz + 0.1)
+    B["conc"].box_ext(px0, px1, py0, py0 + 0.4, rz, rz + 0.16)
+    B["conc"].box_ext(px0, px1, py1 - 0.4, py1, rz, rz + 0.16)
+    B["conc"].box_ext(px0, px0 + 0.4, py0, py1, rz, rz + 0.16)
+    B["conc"].box_ext(px1 - 0.4, px1, py0, py1, rz, rz + 0.16)
+    # pagar pengaman sepanjang tepi dek
+    for s in (-1, 1):
+        xr = s * 7.1
+        for y in frange(24.5, y1 + 0.1, 1.8):
+            B["metal"].box_ext(xr - 0.03, xr + 0.03, y - 0.03, y + 0.03, rz, rz + 1.1)
+        B["metal"].box_ext(xr - 0.03, xr + 0.03, 24.5, y1, rz + 1.05, rz + 1.12)
+        B["metal"].box_ext(xr - 0.02, xr + 0.02, 24.5, y1, rz + 0.55, rz + 0.59)
+    # lift kaca beratap oranye
+    for dx in (0.0, 1.8):
+        for dy in (0.0, 1.8):
+            B["metal"].box_ext(5.0 + dx - 0.05, 5.0 + dx + 0.05,
+                               24.6 + dy - 0.05, 24.6 + dy + 0.05, rz, rz + 4.2)
+    B["glass"].box_ext(5.0, 6.8, 24.62, 24.68, rz, rz + 4.2)
+    B["glass"].box_ext(5.0, 6.8, 26.32, 26.38, rz, rz + 4.2)
+    B["glass"].box_ext(4.97, 5.03, 24.6, 26.4, rz, rz + 4.2)
+    B["glass"].box_ext(6.77, 6.83, 24.6, 26.4, rz, rz + 4.2)
+    B["panel"].box_ext(4.8, 7.0, 24.4, 26.6, rz + 4.2, rz + 5.5)
+    # rumah tangga di ujung sayap (dekat bagian melengkung)
+    B["wall"].box_ext(-7.5, -1.6, 43.0, y1, rz, rz + 4.2)
+    B["conc"].box_ext(-7.7, -1.4, 42.8, y1 + 0.2, rz + 4.2, rz + 4.4)
+    B["glass"].box_ext(-1.6, -1.55, 44.2, 45.2, rz, rz + 2.3)
+    B["ac"].box_ext(-1.6, -1.0, 46.0, 47.0, rz, rz + 0.8)
+
+
+# ------------------------------------------------------- ujung kaca melengkung
+def build_curved_end(B):
+    cx, cy, R = CYL_CX, CYL_CY, CYL_R
+    wall, glass, frame, panel, trim = (B["wall"], B["glass"], B["frame"],
+                                       B["panel"], B["trim"])
+    pi = math.pi
+    park_top = PARK_LEVELS * FLOOR_H           # 9.6
+
+    # --- bagian bawah: parkir spiral (cincin krem terbuka + kolom) ---
+    B["granite"].sector(cx, cy, 0.05, R - 0.9, 0, pi, 0.0, park_top, 36)
+    for k in range(PARK_LEVELS + 1):
+        z = k * FLOOR_H
+        wall.sector(cx, cy, 0.05, R + 0.4, 0, pi, z, z + 0.4, 36)
+        if k < PARK_LEVELS:
+            wall.sector(cx, cy, R, R + 0.4, 0, pi, z + 0.4, z + 1.3, 36)
+    for i in range(9):
+        a = i * pi / 8.0
+        wall.cyl(cx + (R - 0.2) * math.cos(a), cy + (R - 0.2) * math.sin(a),
+                 park_top / 2.0, 0.32, park_top, axis='Z', seg=12)
+    # --- pita oranye pemisah ---
+    panel.sector(cx, cy, R - 0.5, R + 0.4, 0, pi, park_top + 0.4, park_top + 1.3, 36)
+
+    # --- dinding kaca gelap melengkung ---
+    rg = R - 0.3
+    zg0 = park_top + 1.3
+    zring = 19.0
+    zg_top = WING_H - 0.3
+    for (za, zb) in ((zg0, zring), (zring + 0.8, zg_top)):
+        glass.sector(cx, cy, rg - 0.1, rg, 0, pi, za, zb, 36)
+        n = 36
+        for i in range(n + 1):                      # mullion vertikal
+            a = i * pi / n
+            frame.sector(cx, cy, rg, rg + 0.09, a - 0.008, a + 0.008, za, zb, 1)
+        for z in frange(za + 0.0, zb + 0.01, 1.6):  # mullion horizontal
+            frame.sector(cx, cy, rg, rg + 0.09, 0, pi, z - 0.03, z + 0.03, 36)
+        frame.sector(cx, cy, rg, rg + 0.09, 0, pi, zb - 0.03, zb + 0.0, 36)
+    # cincin krem di tengah & di atas
+    wall.sector(cx, cy, rg - 0.2, R + 0.5, 0, pi, zring, zring + 0.8, 36)
+    wall.sector(cx, cy, 0.05, R + 0.5, 0, pi, WING_H - 0.3, WING_H + 0.25, 36)
+    B["conc"].sector(cx, cy, 0.05, R - 0.4, 0, pi, WING_H + 0.25, WING_H + 0.3, 36)
+    # strip vertikal oranye tempat kaca bertemu fasad jendela
+    for s in (-1, 1):
+        trim.box_ext(s * (R - 0.25), s * (R + 0.45), cy - 0.35, cy + 0.35,
+                     park_top + 0.4, WING_H - 0.3)
+
+    # --- elemen atap ujung melengkung ---
+    rz = ROOF_Z_WING
+    B["tank"].cyl(cx, cy + 1.5, rz + 1.5, 1.45, 3.0, axis='Z', seg=24)
+    B["metal"].cyl(cx + 5.5, cy + 2.0, rz + 4.0, 0.05, 8.0, axis='Z', seg=8)
+    for x in frange(-5.5, 5.6, 2.75):               # penyangga tulisan
+        B["metal"].box_ext(x - 0.06, x + 0.06, cy + 2.45, cy + 2.57, rz, rz + 1.7)
+    B["metal"].box_ext(-6.0, 6.0, cy + 2.45, cy + 2.57, rz + 1.6, rz + 1.7)
+    B["logo"].cyl(-6.9, cy + 2.4, rz + 3.0, 0.95, 0.12, axis='Y', seg=28)
+    B["logo"].cyl(6.9, cy + 2.4, rz + 3.0, 0.95, 0.12, axis='Y', seg=28)
+    B["frame"].cyl(-6.9, cy + 2.47, rz + 3.0, 0.62, 0.06, axis='Y', seg=28)
+    B["frame"].cyl(6.9, cy + 2.47, rz + 3.0, 0.62, 0.06, axis='Y', seg=28)
+
+
+# =============================================================================
+# TEKS 3D
+# =============================================================================
+def make_text(name, body, size, width, loc, rot, mat, coll, root,
+              extrude=0.12, offset=0.02):
+    cu = bpy.data.curves.new(name + "_cu", 'FONT')
+    cu.body = body
+    cu.size = size
+    cu.extrude = extrude
+    cu.offset = offset
+    cu.bevel_depth = 0.015
+    cu.align_x = 'CENTER'
+    cu.align_y = 'CENTER'
+    ob = bpy.data.objects.new(name, cu)
+    coll.objects.link(ob)
+    ob.location = loc
+    ob.rotation_euler = rot
+    cu.materials.append(mat)
+    try:
+        bpy.context.view_layer.update()
+        dx = ob.dimensions.x
+        if dx > 1e-4:
+            ob.scale.x *= width / dx           # paskan lebar tulisan
+    except Exception as exc:
+        print("[menara_usm] skala teks dilewati:", exc)
+    try:
+        bpy.context.view_layer.objects.active = ob
+        ob.select_set(True)
+        bpy.ops.object.convert(target='MESH')
+    except Exception as exc:
+        print("[menara_usm] teks tetap berupa kurva:", exc)
+    ob.parent = root
+    return ob
+
+
+def build_texts(M, coll, root):
+    hp = math.pi / 2
+    rz, rw = ROOF_Z_TOWER, ROOF_Z_WING
+    make_text("Teks_MENARA_USM_Depan", "MENARA USM", 2.3, 13.2,
+              (0.0, 0.46, rz + 2.75), (hp, 0, 0), M["gold"], coll, root)
+    make_text("Teks_MENARA_USM_Ujung", "MENARA USM", 2.2, 12.0,
+              (0.0, CYL_CY + 2.5, rw + 2.9), (hp, 0, math.pi), M["gold"], coll, root)
+    make_text("Teks_UNIVERSITAS_SEMARANG", "UNIVERSITAS SEMARANG", 0.6, 9.8,
+              (0.0, -7.68, 7.45), (hp, 0, 0), M["gold"], coll, root,
+              extrude=0.08, offset=0.01)
+    # Tulisan nama gedung dipasang di dinding polos gedung bergrid kaca (tengah),
+    # bukan di lobi menara.
+    make_text("Teks_Gedung_Menara_USM", "GEDUNG MENARA USM", 0.5, 5.2,
+              (24.7, -7.46, 12.4), (hp, 0, 0), M["gold"], coll, root,
+              extrude=0.05, offset=0.006)
+    make_text("Teks_Nama_Muladi", "Prof. Dr. H. MULADI, S.H.", 0.7, 8.0,
+              (24.7, -7.46, 11.3), (hp, 0, 0), M["gold"], coll, root,
+              extrude=0.06, offset=0.008)
+    make_text("Teks_Sambungan_UnivSemarang", "UNIVERSITAS SEMARANG", 0.6, 9.6,
+              (24.5, -7.65, 13.8), (hp, 0, 0), M["ac"], coll, root,
+              extrude=0.1, offset=0.01)
+    make_text("Teks_USM_Logo", "USM", 0.8, 1.8,
+              (0.0, -0.78, 34.6), (hp, 0, 0), M["gold"], coll, root,
+              extrude=0.06, offset=0.01)
+    make_text("Teks_USM_Kolam", "USM", 2.6, 5.6,
+              (0.0, 34.3, ROOF_Z_WING + 0.13), (0, 0, hp), M["pooltext"], coll, root,
+              extrude=0.02, offset=0.0)
+
+
+# =============================================================================
+# SCENE: RESET, KAMERA, CAHAYA, DUNIA, RENDER
+# =============================================================================
+def reset_scene():
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob, do_unlink=True)
+    for c in list(bpy.data.collections):
+        bpy.data.collections.remove(c)
+    for block in (bpy.data.meshes, bpy.data.materials, bpy.data.curves,
+                  bpy.data.cameras, bpy.data.lights):
+        for it in list(block):
+            if it.users == 0:
+                block.remove(it)
+
+
+def add_modifiers(objs):
+    """Bevel untuk tepi bangunan (tetap sebagai modifier, bisa diedit)."""
+    for ob in objs:
+        if ob is None:
+            continue
+        md = ob.modifiers.new("Bevel", 'BEVEL')
+        md.width = 0.03
+        md.segments = 2
+        md.limit_method = 'ANGLE'
+        md.angle_limit = math.radians(35.0)
+
+
+def look_at(ob, target):
+    d = Vector(target) - Vector(ob.location)
+    ob.rotation_euler = d.to_track_quat('-Z', 'Y').to_euler()
+
+
+def setup_cameras(coll, root, scene):
+    specs = {
+        "Cam_Utama":    ((54.0, -64.0, 36.0), (0.0, 25.0, 17.0), 38),
+        "Cam_Depan":    ((0.0, -88.0, 28.0), (0.0, 0.0, 21.0), 40),
+        "Cam_Belakang": ((-58.0, 104.0, 42.0), (0.0, 26.0, 16.0), 36),
+        "Cam_Atas":     ((0.0, 28.0, 150.0), (0.0, 28.05, 0.0), 50),
+    }
+    cams = {}
+    for name, (loc, tgt, lens) in specs.items():
+        cd = bpy.data.cameras.new(name)
+        cd.lens = lens
+        cd.clip_start = 0.1
+        cd.clip_end = 1000.0
+        ob = bpy.data.objects.new(name, cd)
+        coll.objects.link(ob)
+        ob.location = loc
+        look_at(ob, tgt)
+        ob.parent = root
+        cams[name] = ob
+    scene.camera = cams["Cam_Utama"]
+    return cams
+
+
+def setup_lights(coll, root):
+    def sun(name, direction, energy, color):
+        ld = bpy.data.lights.new(name, 'SUN')
+        ld.energy = energy
+        ld.color = color
+        ld.angle = math.radians(2.0)
+        ob = bpy.data.objects.new(name, ld)
+        coll.objects.link(ob)
+        ob.location = (0, 0, 100)
+        ob.rotation_euler = Vector(direction).to_track_quat('-Z', 'Y').to_euler()
+        ob.parent = root
+    sun("Matahari_Utama", (-1.0, 0.8, -1.1), 4.2, (1.0, 0.96, 0.9))
+    sun("Cahaya_Pengisi", (0.7, -0.5, -0.9), 1.2, (0.85, 0.92, 1.0))
+
+
+def setup_world(scene):
+    world = bpy.data.worlds.get("Dunia_USM") or bpy.data.worlds.new("Dunia_USM")
+    world.use_nodes = True
+    bg = None
+    for n in world.node_tree.nodes:
+        if n.type == 'BACKGROUND':
+            bg = n
+    if bg is not None:
+        bg.inputs["Color"].default_value = (0.50, 0.64, 0.82, 1.0)
+        bg.inputs["Strength"].default_value = 1.0
+    scene.world = world
+
+
+def setup_render(scene):
+    r = scene.render
+    r.resolution_x, r.resolution_y = RES_X, RES_Y
+    if FAST_PREVIEW:
+        r.resolution_x, r.resolution_y = 960, 540
+    r.resolution_percentage = 100
+    r.image_settings.file_format = 'PNG'
+    try:
+        scene.view_settings.view_transform = 'Standard'
+    except Exception:
+        pass
+    if RENDER_ENGINE.upper() == "CYCLES":
+        r.engine = 'CYCLES'
+        try:
+            scene.cycles.samples = 16 if FAST_PREVIEW else SAMPLES
+            scene.cycles.use_denoising = True
+            scene.cycles.device = 'CPU'
+        except Exception:
+            pass
+    else:
+        ok = False
+        for name in ('BLENDER_EEVEE_NEXT', 'BLENDER_EEVEE'):
+            try:
+                r.engine = name
+                ok = True
+                break
+            except TypeError:
+                continue
+        if not ok:
+            r.engine = 'CYCLES'
+
+
+def output_dir():
+    if OUTPUT_DIR:
+        return OUTPUT_DIR
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        return os.path.expanduser("~")
+
+
+def render_all(scene, cams):
+    out = output_dir()
+    for cname in RENDER_CAMERAS:
+        cam = cams.get(cname)
+        if cam is None:
+            continue
+        scene.camera = cam
+        fname = OUTPUT_NAME if cname == "Cam_Utama" else \
+            OUTPUT_NAME.replace(".png", "_%s.png" % cname)
+        scene.render.filepath = os.path.join(out, fname)
+        bpy.ops.render.render(write_still=True)
+        print("[menara_usm] render tersimpan:", scene.render.filepath)
+    scene.camera = cams["Cam_Utama"]
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def log(msg):
+    print("[menara_usm] " + msg, flush=True)
+
+
+def main():
+    log("mulai: reset scene")
+    reset_scene()
+    scene = bpy.context.scene
+    M = create_materials()
+
+    coll = bpy.data.collections.new("MENARA_USM")
+    scene.collection.children.link(coll)
+    root = bpy.data.objects.new("Menara_USM_Root", None)
+    coll.objects.link(root)
+
+    log("membangun geometri")
+    B = make_builders(M)
+    build_plinth(B)
+    build_podium(B)
+    build_connector(B)
+    build_tower(B)
+    build_tower_roof(B)
+    build_wing(B)
+    build_exit_stair(B)
+    build_wing_roof(B)
+    build_curved_end(B)
+
+    log("geometri selesai, membuat objek mesh")
+    made = {k: b.finish(coll, root) for k, b in B.items()}
+    add_modifiers([made.get(k) for k in
+                   ("wall", "panel", "panel_lt", "roof", "conc", "granite", "trim")])
+
+    log("membuat teks 3D")
+    build_texts(M, coll, root)
+    log("kamera, cahaya, dunia")
+    cams = setup_cameras(coll, root, scene)
+    setup_lights(coll, root)
+    setup_world(scene)
+    setup_render(scene)
+
+    if SAVE_BLEND:
+        try:
+            path = os.path.join(output_dir(), "menara_usm.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=path)
+            print("[menara_usm] file .blend tersimpan:", path)
+        except Exception as exc:
+            print("[menara_usm] gagal menyimpan .blend:", exc)
+
+    if RENDER_AFTER_BUILD:
+        log("mulai render (bagian paling lama, sabar ya) ...")
+        render_all(scene, cams)
+    log("selesai.")
+
+
+if __name__ == "__main__":
+    main()
+
+gedung fakultas teknologi komunikasi gedung m dan q :
+  
+
+kodenya : 
+# =====================================================================
+#  Three-building institutional complex (hip-roof "tumpang" style)
+#  Blender 5.x script - run from Scripting > Text Editor > Run Script
+#  Only the buildings are modelled (no trees, people, cars or neighbours).
+#
+#  Layout (Y = depan gedung tengah, X = kanan):
+#    KIRI   : sayap menyamping 3 lantai atap datar, DEMPET gedung tengah;
+#             di depannya ruang dekan, di sampingnya tangga 3 lantai
+#    TENGAH : gedung utama, entrance melengkung, atap tumpang 2 tingkat
+#    KANAN  : gedung melintang (tegak lurus), fasad menghadap gedung tengah
+# =====================================================================
+import bpy
+import math
+import random
+
+# ------------------------------ CONFIG -------------------------------
+PREFIX = "BLD_"                 # every datablock made here starts with this
+CLEAR_DEFAULT_OBJECTS = True    # removes the startup Cube / Light / Camera
+RES_X, RES_Y = 1920, 1080
+RENDER_SAMPLES = 48
+CAM_AZIMUTH_DEG = -35.0         # negatif = kamera di barat-daya (fasad kanan terlihat)
+CAM_ELEVATION_DEG = 40.0        # sudut udara / drone
+CAM_LENS_MM = 40.0
+FH = 3.6                        # tinggi lantai gedung tengah (m)
+LFH = 3.4                       # tinggi lantai gedung kiri & kanan (m)
+RESULT = {}                     # filled in at the end (camera info etc.)
+
+
+# --------------------- pure-python vector helpers --------------------
+def v_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def v_cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def v_len(a):
+    return math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
+
+
+def v_norm(a):
+    n = v_len(a) or 1.0
+    return (a[0] / n, a[1] / n, a[2] / n)
+
+
+def planar_uv(pts):
+    """World-scale (metre) UVs projected onto the face's own plane."""
+    n = len(pts)
+    nx = ny = nz = 0.0
+    for i in range(n):
+        x0, y0, z0 = pts[i]
+        x1, y1, z1 = pts[(i + 1) % n]
+        nx += (y0 - y1) * (z0 + z1)
+        ny += (z0 - z1) * (x0 + x1)
+        nz += (x0 - x1) * (y0 + y1)
+    ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+    nx, ny, nz = nx / ln, ny / ln, nz / ln
+    if abs(nz) > 0.95:
+        e1, e2 = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    else:
+        h = math.hypot(nx, ny) or 1.0
+        e1 = (-ny / h, nx / h, 0.0)
+        e2 = v_cross((nx, ny, nz), e1)
+    return [(p[0] * e1[0] + p[1] * e1[1] + p[2] * e1[2],
+             p[0] * e2[0] + p[1] * e2[1] + p[2] * e2[2]) for p in pts]
+
+
+# ------------- geometry batching: one mesh per (collection, material)
+class Batch:
+    def __init__(self):
+        self.data = {}
+
+    def add(self, coll, mat, verts, faces):
+        V, F, UV = self.data.setdefault((coll, mat), ([], [], []))
+        base = len(V)
+        V.extend(verts)
+        for f in faces:
+            F.append(tuple(base + i for i in f))
+            UV.extend(planar_uv([verts[i] for i in f]))
+
+    def points(self, exclude=()):
+        pts = set()
+        for (c, _m), (V, _F, _UV) in self.data.items():
+            if c not in exclude:
+                pts.update(V)
+        return list(pts)
+
+
+B = Batch()
+HEXA_FACES = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+
+
+# ------------------------- primitive builders ------------------------
+def hexa(c, m, v):
+    B.add(c, m, v, HEXA_FACES)
+
+
+def box(c, m, x0, y0, z0, x1, y1, z1):
+    hexa(c, m, [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+                (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)])
+
+
+def frustum(c, m, base, top, z0, z1):
+    """Hip-roof building block. top rect may collapse to a ridge in x or y."""
+    bx0, by0, bx1, by1 = base
+    tx0, ty0, tx1, ty1 = top
+    bv = [(bx0, by0, z0), (bx1, by0, z0), (bx1, by1, z0), (bx0, by1, z0)]
+    if ty1 - ty0 > 1e-6 and tx1 - tx0 > 1e-6:
+        hexa(c, m, bv + [(tx0, ty0, z1), (tx1, ty0, z1), (tx1, ty1, z1), (tx0, ty1, z1)])
+    elif ty1 - ty0 <= 1e-6:        # ridge runs along X
+        B.add(c, m, bv + [(tx0, ty0, z1), (tx1, ty0, z1)],
+              [(0, 3, 2, 1), (0, 1, 5, 4), (1, 2, 5), (2, 3, 4, 5), (3, 0, 4)])
+    else:                          # ridge runs along Y
+        B.add(c, m, bv + [(tx0, ty0, z1), (tx0, ty1, z1)],
+              [(0, 3, 2, 1), (3, 0, 4, 5), (1, 2, 5, 4), (0, 1, 4), (2, 3, 5)])
+
+
+def beam(c, m, p0, p1, w=0.3, h=0.2):
+    d = v_norm(v_sub(p1, p0))
+    s = v_cross(d, (0.0, 0.0, 1.0))
+    if v_len(s) < 1e-6:
+        s = (1.0, 0.0, 0.0)
+    s = v_norm(s)
+    u = v_norm(v_cross(s, d))
+
+    def sec(p):
+        return [(p[0] + s[0] * ks * w / 2 + u[0] * ku * h / 2,
+                 p[1] + s[1] * ks * w / 2 + u[1] * ku * h / 2,
+                 p[2] + s[2] * ks * w / 2 + u[2] * ku * h / 2)
+                for ks, ku in ((-1, -1), (-1, 1), (1, 1), (1, -1))]
+    hexa(c, m, sec(p0) + sec(p1))
+
+
+def pyramid(c, m, cx, cy, z, half, height):
+    v = [(cx - half, cy - half, z), (cx + half, cy - half, z), (cx + half, cy + half, z),
+         (cx - half, cy + half, z), (cx, cy, z + height)]
+    B.add(c, m, v, [(0, 3, 2, 1), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)])
+
+
+def cylinder(c, m, cx, cy, z0, z1, r, seg=14):
+    ring = [(cx + r * math.cos(2 * math.pi * i / seg), cy + r * math.sin(2 * math.pi * i / seg))
+            for i in range(seg)]
+    v = [(x, y, z0) for x, y in ring] + [(x, y, z1) for x, y in ring]
+    f = [tuple(reversed(range(seg))), tuple(range(seg, 2 * seg))]
+    for i in range(seg):
+        j = (i + 1) % seg
+        f.append((i, j, seg + j, seg + i))
+    B.add(c, m, v, f)
+
+
+def _arc_pts(cx, cy, rx, ry, a0, a1, seg):
+    return [(cx + rx * math.cos(a0 + (a1 - a0) * i / seg),
+             cy + ry * math.sin(a0 + (a1 - a0) * i / seg)) for i in range(seg + 1)]
+
+
+def arc_prism(c, m, cx, cy, rx, ry, z0, z1, a0=math.pi, a1=2 * math.pi, seg=14):
+    pts = _arc_pts(cx, cy, rx, ry, a0, a1, seg)
+    n = len(pts)
+    v = [(x, y, z0) for x, y in pts] + [(x, y, z1) for x, y in pts]
+    f = [tuple(reversed(range(n))), tuple(range(n, 2 * n))]
+    for i in range(n):
+        j = (i + 1) % n
+        f.append((i, j, n + j, n + i))
+    B.add(c, m, v, f)
+
+
+def arc_ring(c, m, cx, cy, rx, ry, t, z0, z1, a0=math.pi, a1=2 * math.pi, seg=14):
+    o = _arc_pts(cx, cy, rx, ry, a0, a1, seg)
+    i_ = _arc_pts(cx, cy, rx - t, ry - t, a0, a1, seg)
+    n = len(o)
+    v = ([(x, y, z0) for x, y in o] + [(x, y, z1) for x, y in o] +
+         [(x, y, z0) for x, y in i_] + [(x, y, z1) for x, y in i_])
+    ob, ot, ib, it = 0, n, 2 * n, 3 * n
+    f = []
+    for k in range(seg):
+        k2 = k + 1
+        f.append((ob + k, ob + k2, ot + k2, ot + k))
+        f.append((ib + k2, ib + k, it + k, it + k2))
+        f.append((ot + k, ot + k2, it + k2, it + k))
+        f.append((ob + k, ib + k, ib + k2, ob + k2))
+    B.add(c, m, v, f)
+
+
+def arc_ribs(c, m, cx, cy, rx, ry, z0, z1, a0=math.pi, a1=2 * math.pi, n=44, w=0.035, d=0.035):
+    """Tonjolan vertikal tipis (lis) mengikuti lengkung panel papan nama."""
+    for i in range(n + 1):
+        a = a0 + (a1 - a0) * i / n
+        px, py = cx + rx * math.cos(a), cy + ry * math.sin(a)
+        nx, ny = v_norm((math.cos(a) / rx, math.sin(a) / ry, 0.0))[:2]
+        tx, ty = v_norm((-rx * math.sin(a), ry * math.cos(a), 0.0))[:2]
+        def P(st, r, z):
+            return (px + tx * st * w / 2 + nx * r, py + ty * st * w / 2 + ny * r, z)
+        if tx * ny - ty * nx > 0:
+            order = [(-1, 0), (1, 0), (1, d), (-1, d)]
+        else:
+            order = [(-1, 0), (-1, d), (1, d), (1, 0)]
+        hexa(c, m, [P(st, r, z0) for st, r in order] + [P(st, r, z1) for st, r in order])
+
+
+def rect_ring(c, m, x0, y0, x1, y1, z0, z1, t, sides="SNWE"):
+    if "S" in sides:
+        box(c, m, x0, y0, z0, x1, y0 + t, z1)
+    if "N" in sides:
+        box(c, m, x0, y1 - t, z0, x1, y1, z1)
+    ya = y0 + t if "S" in sides else y0
+    yb = y1 - t if "N" in sides else y1
+    if "W" in sides:
+        box(c, m, x0, ya, z0, x0 + t, yb, z1)
+    if "E" in sides:
+        box(c, m, x1 - t, ya, z0, x1, yb, z1)
+
+
+def wedge(c, m, x0, y0, x1, y1, z_low, z_high, thick):
+    """Mono-pitch slab: low edge at x0, high edge at x1."""
+    bot = [(x0, y0, z_low), (x1, y0, z_high), (x1, y1, z_high), (x0, y1, z_low)]
+    hexa(c, m, bot + [(p[0], p[1], p[2] + thick) for p in bot])
+
+
+def finial(c, x, y, z):
+    box(c, 'roof_trim', x - 0.22, y - 0.22, z, x + 0.22, y + 0.22, z + 0.45)
+    pyramid(c, 'roof_trim', x, y, z + 0.45, 0.30, 0.60)
+
+
+def rail(c, p0, p1, z, h=1.0, gap=1.4):
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    n = max(1, int(round(math.hypot(dx, dy) / gap)))
+    for i in range(n + 1):
+        t = i / n
+        x, y = p0[0] + dx * t, p0[1] + dy * t
+        box(c, 'rail', x - 0.025, y - 0.025, z, x + 0.025, y + 0.025, z + h)
+    for zz in (z + h, z + h * 0.5):
+        beam(c, 'rail', (p0[0], p0[1], zz), (p1[0], p1[1], zz), 0.05, 0.05)
+
+
+def ac_roof(c, x, y, z):
+    box(c, 'ac', x - 0.45, y - 0.18, z, x + 0.45, y + 0.18, z + 0.6)
+
+
+# ------------------------ facade (wall-run) module -------------------
+class Facade:
+    """A wall run: axis 'x' => runs along X at y=fixed; 'y' => along Y at x=fixed.
+    u = distance along the wall, w = distance outward (side = +1 / -1)."""
+
+    def __init__(self, coll, axis, fixed, start, side):
+        self.coll, self.axis, self.fixed, self.start, self.side = coll, axis, fixed, start, side
+
+    def xy(self, u, w):
+        if self.axis == 'x':
+            return (self.start + u, self.fixed + self.side * w)
+        return (self.fixed + self.side * w, self.start + u)
+
+    def box(self, mat, u0, u1, w0, w1, z0, z1):
+        xa, ya = self.xy(u0, w0)
+        xb, yb = self.xy(u1, w1)
+        box(self.coll, mat, min(xa, xb), min(ya, yb), z0, max(xa, xb), max(ya, yb), z1)
+
+
+def segments(a, b, cuts):
+    out, cur = [], a
+    for c0, c1 in sorted(cuts):
+        if c0 > cur:
+            out.append((cur, c0))
+        cur = max(cur, c1)
+    if cur < b:
+        out.append((cur, b))
+    return out
+
+
+def window(F, uc, z0, w, h):
+    u0, u1 = uc - w / 2, uc + w / 2
+    F.box('frame', u0, u1, 0, 0.10, z0, z0 + h)
+    F.box('glass', u0 + 0.07, u1 - 0.07, 0, 0.13, z0 + 0.07, z0 + h - 0.07)
+    n = max(1, int(w // 1.1))
+    for k in range(1, n):
+        um = u0 + w * k / n
+        F.box('frame', um - 0.03, um + 0.03, 0, 0.16, z0, z0 + h)
+    F.box('frame', u0 - 0.04, u1 + 0.04, 0, 0.16, z0 - 0.06, z0 + 0.02)
+
+
+def build_facade(F, length, z_base, floors, fh, bays, rng, skip=(), col_skip=(),
+                 slab_proj=1.1, slab_cuts=None, ac_prob=0.3, win_h=1.55, sill=1.0,
+                 plinth=True):
+    """Green columns + red brick band + dark window modules + cantilever slabs + A/C."""
+    bw = length / bays
+    slab_cuts = slab_cuts or {}
+    if plinth:
+        F.box('concrete', 0, length, 0, 0.14, 0, 0.45)
+    for fl in range(floors):
+        z0 = z_base + fl * fh
+        for i in range(bays + 1):
+            if (fl, i) in col_skip:
+                continue
+            u = i * bw
+            F.box('green', max(0.0, u - 0.26), min(length, u + 0.26), 0, 0.24, z0, z0 + fh)
+        F.box('brick', 0, length, 0, 0.07, z0, z0 + 0.95)
+        for b in range(bays):
+            if (fl, b) not in skip:
+                window(F, (b + 0.5) * bw, z0 + sill, bw - 1.3, win_h)
+        if rng.random() < ac_prob:
+            b = rng.randrange(bays)
+            if (fl, b) not in skip:
+                u = b * bw + 0.95
+                F.box('ac', u - 0.45, u + 0.45, 0.10, 0.40, z0 + 0.3, z0 + 0.85)
+        if fl > 0:
+            for a, b2 in segments(-0.15, length + 0.15, slab_cuts.get(fl, [])):
+                F.box('concrete', a, b2, 0, slab_proj, z0 - 0.25, z0)
+                F.box('fascia', a, b2, slab_proj - 0.04, slab_proj + 0.08, z0 - 0.38, z0 + 0.14)
+
+
+# ------------------------------ roofs --------------------------------
+def tiered_roof(c, eave, z0, inset1, rise1, riser, inset2, rise2, axis):
+    """Two-tier hip roof: truncated lower skirt + shelf riser + upper hip with finials."""
+    ex0, ey0, ex1, ey1 = eave
+    sx0, sy0, sx1, sy1 = ex0 + inset1, ey0 + inset1, ex1 - inset1, ey1 - inset1
+    z1 = z0 + rise1
+    frustum(c, 'roof_tile', eave, (sx0, sy0, sx1, sy1), z0, z1)
+    rect_ring(c, 'fascia', ex0, ey0, ex1, ey1, z0 - 0.04, z0 + 0.30, 0.16)
+    ux0, uy0, ux1, uy1 = sx0 + inset2, sy0 + inset2, sx1 - inset2, sy1 - inset2
+    z2 = z1 + riser
+    box(c, 'roof_trim', ux0, uy0, z1, ux1, uy1, z2)
+    cx, cy = (ux0 + ux1) / 2, (uy0 + uy1) / 2
+    if axis == 'x':
+        run = (uy1 - uy0) / 2
+        top = (ux0 + run, cy, ux1 - run, cy)
+        ends = [(top[0], cy), (top[2], cy)]
+    else:
+        run = (ux1 - ux0) / 2
+        top = (cx, uy0 + run, cx, uy1 - run)
+        ends = [(cx, top[1]), (cx, top[3])]
+    z3 = z2 + rise2
+    frustum(c, 'roof_tile', (ux0, uy0, ux1, uy1), top, z2, z3)
+    lift = 0.06
+    for (px, py) in ((ex0, ey0), (ex1, ey0), (ex1, ey1), (ex0, ey1)):       # skirt hips
+        qx = sx0 if px == ex0 else sx1
+        qy = sy0 if py == ey0 else sy1
+        beam(c, 'roof_trim', (px, py, z0 + lift), (qx, qy, z1 + lift), 0.28, 0.16)
+    for (px, py) in ((ux0, uy0), (ux1, uy0), (ux1, uy1), (ux0, uy1)):       # upper hips
+        e = min(ends, key=lambda q: (q[0] - px) ** 2 + (q[1] - py) ** 2)
+        beam(c, 'roof_trim', (px, py, z2 + lift), (e[0], e[1], z3 + lift), 0.28, 0.16)
+    beam(c, 'roof_trim', (ends[0][0], ends[0][1], z3 + lift), (ends[1][0], ends[1][1], z3 + lift), 0.34, 0.2)
+    for e in ends:
+        finial(c, e[0], e[1], z3)
+
+
+# ---------------------------- building parts -------------------------
+def build_main(rng):
+    """GEDUNG TENGAH: 3 lantai, entrance melengkung di fasad depan."""
+    c = 'Main_Block'
+    H = 3 * FH
+    box(c, 'cream', -14, 0, 0, 14, 16, H)
+    # front facade (8 bays), centre two bays are taken by the curved entrance
+    Ff = Facade(c, 'x', 0.0, -14.0, -1)
+    build_facade(Ff, 28, 0, 3, FH, 8, rng,
+                 skip={(0, 3), (0, 4), (1, 3), (1, 4)}, col_skip={(0, 4), (1, 4)},
+                 slab_cuts={1: [(9.8, 18.2)], 2: [(9.8, 18.2)]}, ac_prob=0.45)
+    # rear facade with tank balcony
+    Fr = Facade(c, 'x', 16.0, -14.0, +1)
+    build_facade(Fr, 28, 0, 3, FH, 8, rng, slab_cuts={2: [(11.0, 18.0)]}, ac_prob=0.4)
+    Fr.box('concrete', 11.0, 18.0, 0, 2.2, 6.95, 7.2)
+    Fr.box('fascia', 11.0, 18.0, 2.16, 2.28, 6.82, 7.34)
+    Fr.box('cream', 11.0, 18.0, 2.0, 2.2, 7.2, 8.3)
+    Fr.box('cream', 11.0, 11.2, 0, 2.2, 7.2, 8.3)
+    Fr.box('cream', 17.8, 18.0, 0, 2.2, 7.2, 8.3)
+    Fr.box('green', 11.0, 11.35, 1.85, 2.2, 3.6, 6.95)
+    Fr.box('green', 17.65, 18.0, 1.85, 2.2, 3.6, 6.95)
+    for u in (13.2, 15.8):
+        x, y = Fr.xy(u, 1.15)
+        cylinder(c, 'tank', x, y, 7.2, 8.5, 0.72, 16)
+        cylinder(c, 'frame', x, y, 8.5, 8.6, 0.50, 12)
+    # curved entrance bay + canopies
+    e = 'Entrance'
+    arc_prism(e, 'cream', 0, 0, 3.5, 2.4, FH, 7.0)
+    arc_ring(e, 'sign', 0, 0, 3.54, 2.44, 0.1, 4.45, 6.2)
+    arc_ring(e, 'glass', 0, 0, 3.53, 2.43, 0.1, 6.3, 6.9)
+    arc_ribs(e, 'sign_rib', 0, 0, 3.54, 2.44, 4.45, 6.2)
+    arc_prism(e, 'concrete', 0, 0, 4.4, 3.1, 7.0, 7.3)
+    arc_ring(e, 'fascia', 0, 0, 4.48, 3.18, 0.14, 6.9, 7.42)
+    arc_prism(e, 'concrete', 0, 0, 4.1, 3.1, 3.3, FH)
+    arc_ring(e, 'fascia', 0, 0, 4.18, 3.18, 0.14, 3.2, 3.72)
+    arc_prism(e, 'concrete', 0, 0, 4.6, 3.6, 0, 0.1)
+    arc_prism(e, 'floor_tile', 0, 0, 4.0, 3.0, 0, 0.22)
+    for a in (math.pi + 0.72, 2 * math.pi - 0.72):          # 2 kolom hijau tebal di tepi pintu
+        x, y = 3.75 * math.cos(a), 2.8 * math.sin(a)
+        box(e, 'green', x - 0.33, y - 0.33, 0.22, x + 0.33, y + 0.33, 3.3)
+    Ff.box('frame', 11.4, 16.6, 0, 0.10, 0.22, 3.1)
+    Ff.box('glass', 11.55, 16.45, 0, 0.13, 0.30, 3.0)
+    for u in (12.7, 14.0, 15.3):
+        Ff.box('frame', u - 0.04, u + 0.04, 0, 0.16, 0.22, 3.1)
+
+
+def build_left_wing(rng):
+    """SAYAP KIRI: menyamping (memanjang searah Y), dempet dinding barat gedung tengah.
+    Badan 3 lantai atap datar + parapet; di depannya RUANG DEKAN (2 lantai, atap datar)."""
+    c = 'Left_Wing'
+    X0, X1, Y0, Y1 = -26.0, -14.0, 5.0, 19.0
+    H = 3 * LFH
+    box(c, 'cream', X0, Y0, 0, X1, Y1, H)
+    # fasad depan lantai 3 (di atas atap ruang dekan)
+    build_facade(Facade(c, 'x', Y0, X0, -1), 12, 2 * LFH, 1, LFH, 3, rng, slab_proj=1.0,
+                 ac_prob=0.5, plinth=False)
+    # fasad belakang & sisi barat (bagian belakang, di luar area tangga)
+    build_facade(Facade(c, 'x', Y1, X0, +1), 12, 0, 3, LFH, 3, rng, slab_proj=1.0, ac_prob=0.3)
+    build_facade(Facade(c, 'y', X0, 11.5, -1), Y1 - 11.5, 0, 3, LFH, 2, rng, slab_proj=0.9, ac_prob=0.3)
+    # atap datar + parapet + AC outdoor
+    box(c, 'concrete', X0 - 0.65, Y0 - 0.65, H, X1, Y1 + 0.65, H + 0.28)
+    rect_ring(c, 'fascia', X0 - 0.7, Y0 - 0.7, X1, Y1 + 0.7, H - 0.12, H + 0.55, 0.2, "SNW")
+    for (x, y) in ((-24.0, 15.5), (-21.0, 16.5), (-18.5, 17.5), (-23.5, 7.0)):
+        ac_roof(c, x, y, H + 0.28)
+    # ---- RUANG DEKAN: 2 lantai di depan sayap ----
+    H2 = 2 * LFH
+    DX0, DX1, DY0 = -25.0, -14.0, -1.5
+    box(c, 'cream', DX0, DY0, 0, DX1, Y0, H2)
+    build_facade(Facade(c, 'x', DY0, DX0, -1), DX1 - DX0, 0, 2, LFH, 3, rng, slab_proj=1.2, ac_prob=0.4)
+    build_facade(Facade(c, 'y', DX0, DY0, -1), Y0 - DY0, 0, 2, LFH, 2, rng, slab_proj=0.9, ac_prob=0.2)
+    box(c, 'concrete', DX0 - 0.6, DY0 - 0.6, H2, DX1, Y0, H2 + 0.28)
+    rect_ring(c, 'fascia', DX0 - 0.65, DY0 - 0.65, DX1, Y0, H2 - 0.12, H2 + 0.5, 0.18, "SW")
+
+
+def build_right_wing(rng):
+    """BANGUNAN KANAN: berdiri melintang. Fasad depan menghadap -X ke gedung tengah."""
+    c = 'Right_Wing'
+    X0, X1, Y0, Y1 = 20.0, 29.5, -4.0, 18.0
+    H = 3 * LFH
+    box(c, 'cream', X0, Y0, 0, X1, Y1, H)
+    # fasad depan (panjang 22 m) menghadap barat -> gedung tengah
+    build_facade(Facade(c, 'y', X0, Y0, -1), 22, 0, 3, LFH, 5, rng,
+                 skip={(2, 2)}, slab_proj=1.4, ac_prob=0.3)
+    for fl in (1, 2):                                   # railing balkon
+        rail(c, (X0 - 1.3, Y0 + 0.2), (X0 - 1.3, Y1 - 0.2), fl * LFH)
+    build_facade(Facade(c, 'y', X1, Y0, +1), 22, 0, 3, LFH, 5, rng, slab_proj=0.9, ac_prob=0.3)
+    build_facade(Facade(c, 'x', Y0, X0, -1), 9.5, 0, 3, LFH, 2, rng, slab_proj=0.9, ac_prob=0.0)
+    build_facade(Facade(c, 'x', Y1, X0, +1), 9.5, 0, 3, LFH, 2, rng, slab_proj=0.9, ac_prob=0.0)
+
+
+def build_annex_and_stairs(rng):
+    """TANGGA 3 lantai (terbuka) di samping barat sayap kiri, atap genteng miring."""
+    c = 'Annex_and_Stairs'
+    x0, x1, y0, y1 = -31.5, -26.0, 5.0, 11.5
+    box(c, 'floor_tile', x0, y0, 0, x1, y1, 0.15)
+    for z in (3.4, 6.8):
+        box(c, 'concrete', x0, y0, z - 0.25, x1, y1, z)
+        rect_ring(c, 'fascia', x0 - 0.05, y0 - 0.05, x1, y1 + 0.05, z - 0.38, z + 0.12, 0.1, "SNW")
+        rail(c, (x0 + 0.1, y0 + 0.1), (x0 + 0.1, y1 - 0.1), z)
+        rail(c, (x0 + 0.1, y0 + 0.1), (x1, y0 + 0.1), z)
+        rail(c, (x0 + 0.1, y1 - 0.1), (x1, y1 - 0.1), z)
+    ym = (y0 + y1) / 2
+    for (x, y) in ((x0 + 0.2, y0 + 0.2), (x0 + 0.2, y1 - 0.2), (x0 + 0.2, ym),
+                   (x0 + 2.8, y0 + 0.2), (x0 + 2.8, y1 - 0.2)):
+        box(c, 'green', x - 0.17, y - 0.17, 0.15, x + 0.17, y + 0.17, 9.6)
+    wedge(c, 'roof_tile', x0 - 0.5, y0 - 0.5, x1, y1 + 0.5, 9.35, 10.3, 0.22)
+    # penutup genteng miring di atas jalur tangga luar
+    wedge(c, 'roof_tile', -29.8, 11.6, -26.0, 19.0, 6.9, 9.3, 0.2)
+    for y in (11.8, 18.8):
+        box(c, 'green', -29.75, y - 0.15, 0, -29.45, y + 0.15, 6.9)
+
+
+# ------------------------------ materials ----------------------------
+MATS = {}
+
+
+def _clear_nodes(mat):
+    try:
+        mat.use_nodes = True
+    except Exception:
+        pass
+    nt = mat.node_tree
+    if nt is None:
+        return None, None
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return nt, bsdf
+
+
+def _tex_noise(nt, bsdf, c0, c1, scale):
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = scale
+    nz.inputs["Detail"].default_value = 6.0
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.35
+    ramp.color_ramp.elements[1].position = 0.65
+    ramp.color_ramp.elements[0].color = (c0[0], c0[1], c0[2], 1.0)
+    ramp.color_ramp.elements[1].color = (c1[0], c1[1], c1[2], 1.0)
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+    nt.links.new(nz.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+
+
+def _tex_brick(nt, bsdf, c1, c2, mortar, bw, rh, msize, bump):
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    br = nt.nodes.new("ShaderNodeTexBrick")
+    br.offset = 0.5
+    br.offset_frequency = 2
+    br.inputs["Color1"].default_value = (c1[0], c1[1], c1[2], 1.0)
+    br.inputs["Color2"].default_value = (c2[0], c2[1], c2[2], 1.0)
+    br.inputs["Mortar"].default_value = (mortar[0], mortar[1], mortar[2], 1.0)
+    br.inputs["Scale"].default_value = 1.0
+    br.inputs["Brick Width"].default_value = bw
+    br.inputs["Row Height"].default_value = rh
+    br.inputs["Mortar Size"].default_value = msize
+    nt.links.new(tc.outputs["UV"], br.inputs["Vector"])
+    nt.links.new(br.outputs["Color"], bsdf.inputs["Base Color"])
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    nt.links.new(br.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+def make_mat(name, color, rough=0.8, metal=0.0, noise=None, brick=None, emit=None):
+    mat = bpy.data.materials.new(PREFIX + name)
+    mat.diffuse_color = (color[0], color[1], color[2], 1.0)
+    MATS[name] = mat
+    nt, bsdf = _clear_nodes(mat)
+    if nt is None:
+        return
+    bsdf.inputs["Base Color"].default_value = (color[0], color[1], color[2], 1.0)
+    bsdf.inputs["Roughness"].default_value = rough
+    bsdf.inputs["Metallic"].default_value = metal
+    if emit:
+        for key, val in (("Emission Color", (emit[0], emit[1], emit[2], 1.0)), ("Emission Strength", emit[3])):
+            if key in bsdf.inputs:
+                bsdf.inputs[key].default_value = val
+    try:                                   # procedural detail is optional
+        if noise:
+            _tex_noise(nt, bsdf, noise[0], noise[1], noise[2])
+        elif brick:
+            _tex_brick(nt, bsdf, *brick)
+    except Exception as exc:
+        print("texture skipped for", name, exc)
+
+
+def build_materials():
+    make_mat('cream', (0.90, 0.86, 0.70), 0.9, noise=((0.78, 0.74, 0.58), (0.94, 0.90, 0.76), 0.5))
+    make_mat('sign', (0.93, 0.90, 0.78), 0.8)
+    make_mat('sign_rib', (0.74, 0.70, 0.56), 0.8)
+    make_mat('text_yellow', (1.0, 0.78, 0.02), 0.5, emit=(1.0, 0.70, 0.0, 1.0))
+    make_mat('text_dark', (0.04, 0.035, 0.03), 0.6)
+    make_mat('green', (0.12, 0.33, 0.16), 0.7, noise=((0.09, 0.27, 0.12), (0.17, 0.39, 0.20), 0.8))
+    make_mat('brick', (0.50, 0.15, 0.09), 0.85,
+             brick=((0.54, 0.17, 0.10), (0.40, 0.11, 0.07), (0.62, 0.58, 0.50), 0.38, 0.12, 0.012, 0.25))
+    make_mat('concrete', (0.45, 0.43, 0.40), 0.95, noise=((0.33, 0.31, 0.29), (0.57, 0.55, 0.51), 0.35))
+    make_mat('fascia', (0.20, 0.11, 0.16), 0.6)
+    make_mat('frame', (0.025, 0.02, 0.02), 0.5)
+    make_mat('glass', (0.015, 0.03, 0.045), 0.05)
+    make_mat('roof_tile', (0.12, 0.06, 0.06), 0.45,
+             brick=((0.11, 0.05, 0.045), (0.18, 0.09, 0.13), (0.025, 0.012, 0.012), 0.30, 0.34, 0.02, 0.5))
+    make_mat('roof_trim', (0.09, 0.04, 0.035), 0.5)
+    make_mat('ac', (0.92, 0.93, 0.94), 0.5)
+    make_mat('rail', (0.62, 0.64, 0.66), 0.35, metal=0.8)
+    make_mat('floor_tile', (0.72, 0.33, 0.15), 0.6)
+    make_mat('tank', (0.15, 0.55, 0.85), 0.4)
+    make_mat('led', (1.0, 0.85, 0.05), 0.5, emit=(1.0, 0.85, 0.05, 4.0))
+    make_mat('ground', (0.45, 0.46, 0.45), 0.95, noise=((0.40, 0.41, 0.40), (0.52, 0.53, 0.51), 0.08))
+
+
+# ------------------------- scene / camera / light --------------------
+def euler_from_forward(f):
+    """XYZ euler for an object whose local -Z looks along f (camera / sun)."""
+    r = v_norm(v_cross(f, (0.0, 0.0, 1.0)))
+    u = v_cross(r, f)
+    b = (-f[0], -f[1], -f[2])
+    beta = math.asin(max(-1.0, min(1.0, -r[2])))
+    alpha = math.atan2(u[2], b[2])
+    gamma = math.atan2(r[1], r[0])
+    return (alpha, beta, gamma)
+
+
+def fit_camera(points, az_deg, el_deg, lens, aspect, fill=0.9):
+    """Dolly back until every building vertex sits inside the frame."""
+    lo = [min(p[i] for p in points) for i in range(3)]
+    hi = [max(p[i] for p in points) for i in range(3)]
+    tgt = [(lo[i] + hi[i]) / 2 for i in range(3)]
+    az, el = math.radians(az_deg), math.radians(el_deg)
+    f = (-math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), -math.sin(el))
+    r = v_norm(v_cross(f, (0.0, 0.0, 1.0)))
+    u = v_cross(r, f)
+    tan_h = 18.0 / lens
+    tan_v = tan_h / aspect
+    D = 50.0
+    for _ in range(4):
+        D = 5.0
+        proj = []
+        for p in points:
+            d = (p[0] - tgt[0], p[1] - tgt[1], p[2] - tgt[2])
+            px = d[0] * r[0] + d[1] * r[1] + d[2] * r[2]
+            py = d[0] * u[0] + d[1] * u[1] + d[2] * u[2]
+            pf = d[0] * f[0] + d[1] * f[1] + d[2] * f[2]
+            proj.append((px, py, pf))
+            D = max(D, abs(px) / (fill * tan_h) - pf, abs(py) / (fill * tan_v) - pf)
+        nx = [q[0] / ((D + q[2]) * tan_h) for q in proj]
+        ny = [q[1] / ((D + q[2]) * tan_v) for q in proj]
+        mx, my = (min(nx) + max(nx)) / 2, (min(ny) + max(ny)) / 2
+        for i in range(3):
+            tgt[i] += r[i] * mx * tan_h * D + u[i] * my * tan_v * D
+    loc = (tgt[0] - f[0] * D, tgt[1] - f[1] * D, tgt[2] - f[2] * D)
+    return loc, f, tgt, D
+
+
+def setup_world(scene):
+    world = bpy.data.worlds.new(PREFIX + "World")
+    scene.world = world
+    try:
+        world.use_nodes = True
+    except Exception:
+        pass
+    nt = world.node_tree
+    if nt is None:
+        return
+    nt.nodes.clear()
+    bg = nt.nodes.new("ShaderNodeBackground")
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    bg.inputs["Color"].default_value = (0.66, 0.70, 0.75, 1.0)
+    bg.inputs["Strength"].default_value = 1.0
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+
+
+def setup_scene(coll):
+    scene = bpy.context.scene
+    valid = {e.identifier for e in scene.render.bl_rna.properties['engine'].enum_items}
+    for eng in ('BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT', 'CYCLES', 'BLENDER_WORKBENCH'):
+        if eng in valid:
+            scene.render.engine = eng
+            RESULT['engine'] = eng
+            break
+    scene.render.resolution_x, scene.render.resolution_y = RES_X, RES_Y
+    scene.render.resolution_percentage = 100
+    try:
+        scene.eevee.taa_render_samples = RENDER_SAMPLES
+    except Exception:
+        pass
+    try:
+        scene.view_settings.view_transform = 'Standard'
+    except Exception:
+        pass
+    setup_world(scene)
+
+    # ground plane (added to the 'Scene' batch so it is excluded from camera fitting)
+    box('Scene', 'ground', -120, -90, -0.6, 120, 90, -0.02)
+
+    cam_data = bpy.data.cameras.new(PREFIX + "Camera")
+    cam_data.lens = CAM_LENS_MM
+    cam_data.clip_start, cam_data.clip_end = 0.5, 2000.0
+    cam = bpy.data.objects.new(PREFIX + "Camera", cam_data)
+    loc, fwd, tgt, dist = fit_camera(B.points(exclude=('Scene',)), CAM_AZIMUTH_DEG,
+                                     CAM_ELEVATION_DEG, CAM_LENS_MM, RES_X / RES_Y)
+    cam.location = loc
+    cam.rotation_euler = euler_from_forward(fwd)
+    coll['Scene'].objects.link(cam)
+    scene.camera = cam
+
+    sun_data = bpy.data.lights.new(PREFIX + "Sun", 'SUN')
+    sun_data.energy = 3.5
+    sun_data.angle = math.radians(1.5)
+    sun_data.color = (1.0, 0.96, 0.90)
+    sun = bpy.data.objects.new(PREFIX + "Sun", sun_data)
+    sun.location = (tgt[0] + 40, tgt[1] - 40, tgt[2] + 60)
+    sun.rotation_euler = euler_from_forward(v_norm((-0.5, 0.65, -0.75)))
+    coll['Scene'].objects.link(sun)
+    RESULT.update(cam_loc=loc, cam_forward=fwd, target=tgt, distance=dist)
+
+
+# --------------------------------- main ------------------------------
+def purge():
+    for coll in list(bpy.data.collections):
+        if coll.name.startswith(PREFIX):
+            for obj in list(coll.objects):
+                bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.collections.remove(coll)
+    for block in (bpy.data.meshes, bpy.data.materials, bpy.data.cameras,
+                  bpy.data.lights, bpy.data.worlds):
+        for item in list(block):
+            if item.name.startswith(PREFIX):
+                try:
+                    block.remove(item)
+                except Exception:
+                    pass
+    if CLEAR_DEFAULT_OBJECTS:
+        for name in ("Cube", "Light", "Camera"):
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                bpy.data.objects.remove(obj, do_unlink=True)
+
+
+def make_collections():
+    scene = bpy.context.scene
+    root = bpy.data.collections.new(PREFIX + "Building_Model")
+    scene.collection.children.link(root)
+    coll = {}
+    for name in ('Main_Block', 'Entrance', 'Left_Wing', 'Right_Wing', 'Roofs',
+                 'Annex_and_Stairs', 'Scene'):
+        cc = bpy.data.collections.new(PREFIX + name)
+        root.children.link(cc)
+        coll[name] = cc
+    return coll
+
+
+def flush_to_blender(coll):
+    for (cname, mname), (V, F, UV) in B.data.items():
+        name = "%s%s_%s" % (PREFIX, cname, mname)
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(V, [], F)
+        mesh.update()
+        uvl = mesh.uv_layers.new(name="UVMap")
+        flat = [c for uv in UV for c in uv]
+        if len(flat) == 2 * len(mesh.loops):
+            uvl.data.foreach_set("uv", flat)
+        mesh.materials.append(MATS[mname])
+        obj = bpy.data.objects.new(name, mesh)
+        coll[cname].objects.link(obj)
+
+
+def add_text_arc(coll, text, z, span, stretch, mat_name, rx=3.62, ry=2.52, tag="t", outline=False):
+    """Huruf 3D satu-satu mengikuti lengkung panel (dibaca kiri->kanan dari depan)."""
+    mat = MATS[mat_name]
+    objs = []
+    for k, ch in enumerate(text):
+        if ch == ' ':
+            objs.append(None)
+            continue
+        cur = bpy.data.curves.new("%s%s_%d" % (PREFIX, tag, k), 'FONT')
+        cur.body = ch
+        cur.align_x, cur.align_y = 'CENTER', 'CENTER'
+        cur.extrude = 0.03
+        cur.bevel_depth = 0.004
+        cur.materials.append(mat)
+        ob = bpy.data.objects.new("%s%s_%d" % (PREFIX, tag, k), cur)
+        coll.objects.link(ob)
+        objs.append(ob)
+    bpy.context.view_layer.update()
+    adv = []
+    for ob in objs:
+        if ob is None:
+            adv.append(0.55)
+        else:
+            adv.append((ob.dimensions.x or 0.7) + 0.30)
+    total = sum(adv)
+    sz = span / total
+    # tabel panjang busur setengah elips depan (a = pi .. 2pi)
+    N = 600
+    arc = [math.pi + math.pi * i / N for i in range(N + 1)]
+    cum = [0.0]
+    for i in range(1, N + 1):
+        x0, y0 = rx * math.cos(arc[i - 1]), ry * math.sin(arc[i - 1])
+        x1, y1 = rx * math.cos(arc[i]), ry * math.sin(arc[i])
+        cum.append(cum[-1] + math.hypot(x1 - x0, y1 - y0))
+    s_mid = cum[N] / 2.0
+    pos = 0.0
+    for ob, w in zip(objs, adv):
+        centre = s_mid + (pos + w / 2.0 - total / 2.0) * sz
+        pos += w
+        if ob is None:
+            continue
+        centre = max(0.0, min(cum[N], centre))
+        j = min(range(N + 1), key=lambda q: abs(cum[q] - centre))
+        a = arc[j]
+        tx, ty = -rx * math.sin(a), ry * math.cos(a)
+        ob.location = (rx * math.cos(a), ry * math.sin(a), z)
+        ob.rotation_euler = (math.pi / 2, 0.0, math.atan2(ty, tx))
+        ob.scale = (sz, sz * stretch, sz)
+        if outline:                      # garis tepi gelap di belakang huruf supaya terbaca
+            cur2 = ob.data.copy()
+            cur2.materials.clear()
+            cur2.materials.append(MATS['text_dark'])
+            ob2 = bpy.data.objects.new(ob.name + "_ol", cur2)
+            coll.objects.link(ob2)
+            nx, ny = v_norm((math.cos(a) / rx, math.sin(a) / ry, 0.0))[:2]
+            ob2.location = (ob.location[0] - nx * 0.015, ob.location[1] - ny * 0.015, z)
+            ob2.rotation_euler = ob.rotation_euler
+            ob2.scale = (sz * 1.2, sz * stretch * 1.2, sz)
+
+
+def add_entrance_text(coll):
+    c = coll['Entrance']
+    # papan nama gelap kecil
+    add_text_arc(c, "GEDUNG", 5.95, 1.25, 1.0, 'text_dark', tag="g1")
+    add_text_arc(c, "Prof. dr. MOELJONO S. TRASTOTENOJO, Sp.A(K)", 5.62, 6.0, 1.0, 'text_dark', tag="g2")
+    # tulisan kuning menyala
+    add_text_arc(c, "FAKULTAS TEKNOLOGI INFORMASI", 5.12, 7.6, 1.35, 'text_yellow', tag="f1", outline=True)
+    add_text_arc(c, "DAN KOMUNIKASI", 4.62, 4.6, 1.35, 'text_yellow', tag="f2", outline=True)
+
+
+def main():
+    purge()
+    coll = make_collections()
+    build_materials()
+    rng = random.Random(42)
+    build_main(rng)
+    build_left_wing(rng)
+    build_right_wing(rng)
+    build_annex_and_stairs(rng)
+    # TENGAH: atap tumpang dua tingkat
+    tiered_roof('Roofs', (-15.2, -1.2, 15.2, 17.2), 3 * FH, 4.5, 2.6, 0.45, 0.4, 2.7, 'x')
+    # KANAN: bubungan searah sumbu Y (melintang terhadap gedung tengah)
+    tiered_roof('Roofs', (18.8, -5.2, 30.7, 19.2), 3 * LFH, 3.0, 2.2, 0.4, 0.4, 2.2, 'y')
+    # atap sekunder kecil yang menonjol di fasad bangunan kanan
+    frustum('Roofs', 'roof_tile', (17.7, 4.4, 22.9, 9.6), (20.3, 6.1, 20.3, 7.9), 8.9, 10.7)
+    setup_scene(coll)
+    flush_to_blender(coll)
+    try:
+        add_entrance_text(coll)
+    except Exception as exc:
+        print('entrance text skipped:', exc)
+    nv = sum(len(v[0]) for v in B.data.values())
+    print("Building built: %d meshes, %d vertices, engine=%s" % (len(B.data), nv, RESULT.get('engine')))
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+gedung psikolog : 
+ 
+ 
+
+Kodenya :
+"""
+Fakultas Psikologi - procedural 3D architectural model for Blender (3.x / 4.x)
+=============================================================================
+Only the main building is modelled (no trees, neighbouring buildings, roads, cars).\nEnhanced saturated materials and higher-contrast lighting are included.
+
+USAGE
+  GUI :  Blender > Scripting tab > Open this file > Run Script
+  CLI :  blender -b -P build_fakultas_psikologi.py               (saves .blend only)
+         blender -b -P build_fakultas_psikologi.py -- --render   (also renders PNG)
+
+Outputs are written next to this script:
+  fakultas_psikologi.blend, fakultas_psikologi_render.png
+
+Axes: building front faces -Y, X is left/right, Z is up. 1 unit = 1 metre.
+All dimensions are estimated from the reference photos (4 floors, ~14.4 m to roof slab).
+"""
+import bpy, bmesh, math, os, sys
+from mathutils import Vector
+
+try:
+    OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    OUT_DIR = os.path.expanduser("~")
+DO_RENDER = "--render" in sys.argv
+
+# ----------------------------------------------------------------- dimensions
+H = 3.6                  # floor-to-floor height
+NL = 4                   # number of floors
+TOP = H * NL             # 14.4 top slab level
+HALF_W = 12.0            # half width of main block
+DEPTH = 18.0             # depth of main block
+R = 6.54                 # radius of the curved front bay
+SAG = 3.0                # how far the curved bay projects in front of the facade
+CY = -SAG + R            # arc centre (y)
+TH = math.asin(5.5 / R)  # half angle of the curved bay (bay chord = 11 m)
+
+# ------------------------------------------------------------------ scene prep
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+scene = bpy.context.scene
+COLL = bpy.data.collections.new("Fakultas_Psikologi")
+scene.collection.children.link(COLL)
+
+# ------------------------------------------------------------------- materials
+def set_input(bsdf, names, value):
+    for n in names:
+        if n in bsdf.inputs:
+            bsdf.inputs[n].default_value = value
+            return
+
+def make_mat(name, color, rough=0.7, metal=0.0):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    b = m.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*color, 1.0)
+    b.inputs["Roughness"].default_value = rough
+    b.inputs["Metallic"].default_value = metal
+    return m
+
+def procedural_brick(mat, c1, c2, mortar, scale, bw, rh, msize, bump, rough):
+    """Tri-planar (world-space) brick/tile pattern so it works on any face orientation."""
+    nt = mat.node_tree
+    N, Lk = nt.nodes, nt.links
+    bsdf = N["Principled BSDF"]
+    bsdf.inputs["Roughness"].default_value = rough
+    tc = N.new("ShaderNodeTexCoord")
+    sp = N.new("ShaderNodeSeparateXYZ")
+    Lk.new(tc.outputs["Object"], sp.inputs["Vector"])
+    sn = N.new("ShaderNodeSeparateXYZ")
+    Lk.new(tc.outputs["Normal"], sn.inputs["Vector"])
+
+    def brick(vec_socket):
+        b = N.new("ShaderNodeTexBrick")
+        b.offset = 0.5
+        b.offset_frequency = 2
+        b.inputs["Color1"].default_value = (*c1, 1.0)
+        b.inputs["Color2"].default_value = (*c2, 1.0)
+        b.inputs["Mortar"].default_value = (*mortar, 1.0)
+        b.inputs["Scale"].default_value = scale
+        b.inputs["Mortar Size"].default_value = msize
+        b.inputs["Brick Width"].default_value = bw
+        b.inputs["Row Height"].default_value = rh
+        Lk.new(vec_socket, b.inputs["Vector"])
+        return b
+
+    def proj(a, bb):
+        c = N.new("ShaderNodeCombineXYZ")
+        Lk.new(sp.outputs[a], c.inputs["X"])
+        Lk.new(sp.outputs[bb], c.inputs["Y"])
+        return brick(c.outputs[0])
+
+    b_xy, b_xz, b_yz = proj("X", "Y"), proj("X", "Z"), proj("Y", "Z")
+
+    def weight(axis):
+        ab = N.new("ShaderNodeMath"); ab.operation = 'ABSOLUTE'
+        Lk.new(sn.outputs[axis], ab.inputs[0])
+        pw = N.new("ShaderNodeMath"); pw.operation = 'POWER'
+        pw.inputs[1].default_value = 8.0
+        Lk.new(ab.outputs[0], pw.inputs[0])
+        return pw.outputs[0]
+
+    wx, wy, wz = weight("X"), weight("Y"), weight("Z")
+
+    def math(op, a, b):
+        n = N.new("ShaderNodeMath"); n.operation = op
+        Lk.new(a, n.inputs[0]); Lk.new(b, n.inputs[1])
+        return n.outputs[0]
+
+    total = math('ADD', math('ADD', wx, wy), wz)
+    wx, wy, wz = math('DIVIDE', wx, total), math('DIVIDE', wy, total), math('DIVIDE', wz, total)
+
+    def vscale(vec, w):
+        n = N.new("ShaderNodeVectorMath"); n.operation = 'SCALE'
+        Lk.new(vec, n.inputs[0]); Lk.new(w, n.inputs["Scale"])
+        return n.outputs[0]
+
+    def vadd(a, b):
+        n = N.new("ShaderNodeVectorMath"); n.operation = 'ADD'
+        Lk.new(a, n.inputs[0]); Lk.new(b, n.inputs[1])
+        return n.outputs[0]
+
+    col = vadd(vadd(vscale(b_xy.outputs["Color"], wz), vscale(b_xz.outputs["Color"], wy)),
+               vscale(b_yz.outputs["Color"], wx))
+    fac = math('ADD', math('ADD', math('MULTIPLY', b_xy.outputs["Fac"], wz),
+                           math('MULTIPLY', b_xz.outputs["Fac"], wy)),
+               math('MULTIPLY', b_yz.outputs["Fac"], wx))
+    Lk.new(col, bsdf.inputs["Base Color"])
+    bp = N.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    bp.inputs["Distance"].default_value = 0.03
+    Lk.new(fac, bp.inputs["Height"])
+    Lk.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
+
+M = {}
+M["cream"] = make_mat("Wall_Cream", (0.95, 0.82, 0.60), 0.82)
+M["green"] = make_mat("Column_Green", (0.10, 0.34, 0.13), 0.58)
+M["fin"] = make_mat("Fin_Red", (0.78, 0.12, 0.17), 0.52)
+M["concrete"] = make_mat("Concrete", (0.58, 0.57, 0.53), 0.88)
+M["fascia"] = make_mat("Fascia_PurpleBrown", (0.27, 0.11, 0.16), 0.58)
+M["flat"] = make_mat("Roof_Flat_Bitumen", (0.10, 0.09, 0.09), 0.92)
+M["dark"] = make_mat("Window_Dark", (0.025, 0.055, 0.075), 0.24, 0.22)
+M["steel"] = make_mat("Steel", (0.75, 0.75, 0.78), 0.3, 1.0)
+M["tank"] = make_mat("Tank_Orange", (0.95, 0.16, 0.055), 0.42)
+M["ac"] = make_mat("AC_White", (0.9, 0.9, 0.9), 0.5)
+M["wood"] = make_mat("Furniture_Wood", (0.30, 0.13, 0.06), 0.6)
+M["door"] = make_mat("Door_Frame", (0.05, 0.05, 0.06), 0.4, 0.6)
+M["cap"] = make_mat("Roof_Ridge_Caps", (0.28, 0.12, 0.09), 0.5)
+
+M["brick"] = make_mat("Brick_Red", (0.58, 0.12, 0.065), 0.78)
+procedural_brick(M["brick"], (0.62, 0.15, 0.075), (0.46, 0.085, 0.045), (0.70, 0.61, 0.50),
+                 3.0, 0.5, 0.25, 0.025, 0.35, 0.78)
+M["tiles"] = make_mat("Roof_Tiles_DarkBrown", (0.20, 0.085, 0.055), 0.48)
+procedural_brick(M["tiles"], (0.27, 0.105, 0.065), (0.16, 0.065, 0.045), (0.055, 0.028, 0.022),
+                 2.6, 0.5, 0.9, 0.035, 0.45, 0.48)
+
+M["curtain1"] = make_mat("Curtain_LightBlue", (0.12, 0.42, 0.72), 0.88)
+M["curtain2"] = make_mat("Curtain_DarkTeal", (0.025, 0.20, 0.27), 0.88)
+M["glass"] = make_mat("Glass_BlueTint", (0.20, 0.48, 0.68), 0.18)
+gb = M["glass"].node_tree.nodes["Principled BSDF"]
+set_input(gb, ("Transmission Weight", "Transmission"), 0.22)
+set_input(gb, ("IOR",), 1.45)
+
+M["sign"] = make_mat("Sign_Yellow", (1.0, 0.72, 0.015), 0.38)
+sb = M["sign"].node_tree.nodes["Principled BSDF"]
+set_input(sb, ("Emission Color", "Emission"), (1.0, 0.75, 0.0, 1.0))
+set_input(sb, ("Emission Strength",), 4.0)
+
+M["ground"] = make_mat("Ground_Neutral", (0.48, 0.49, 0.50), 1.0)
+
+# ------------------------------------------------------------ geometry helpers
+_groups = {}
+def G(name, mat):
+    if name not in _groups:
+        _groups[name] = (bmesh.new(), mat)
+    return _groups[name][0]
+
+def b_prism(bm, pts, z0, z1, zfun=None):
+    n = len(pts)
+    zf = zfun or (lambda x, y: 0.0)
+    bot = [bm.verts.new((x, y, z0 + zf(x, y))) for x, y in pts]
+    top = [bm.verts.new((x, y, z1 + zf(x, y))) for x, y in pts]
+    bm.faces.new(bot[::-1])
+    bm.faces.new(top)
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((bot[i], bot[j], top[j], top[i]))
+
+def b_box(bm, x0, x1, y0, y1, z0, z1):
+    b_prism(bm, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], z0, z1)
+
+def circ(cx, cy, r, n=32):
+    return [(cx + r * math.cos(2 * math.pi * i / n), cy + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
+
+def b_cyl(bm, cx, cy, r, z0, z1, n=32):
+    b_prism(bm, circ(cx, cy, r, n), z0, z1)
+
+def b_strip(bm, outer, inner, z0, z1, zfun=None):
+    """Extruded band between two equal-length polylines (left -> right)."""
+    zf = zfun or (lambda x, y: 0.0)
+    n = len(outer)
+    ot = [bm.verts.new((x, y, z1 + zf(x, y))) for x, y in outer]
+    ob = [bm.verts.new((x, y, z0 + zf(x, y))) for x, y in outer]
+    it = [bm.verts.new((x, y, z1 + zf(x, y))) for x, y in inner]
+    ib = [bm.verts.new((x, y, z0 + zf(x, y))) for x, y in inner]
+    for i in range(n - 1):
+        j = i + 1
+        bm.faces.new((ot[i], ot[j], it[j], it[i]))
+        bm.faces.new((ib[j], ib[i], ob[i], ob[j]))
+        bm.faces.new((ob[i], ob[j], ot[j], ot[i]))
+        bm.faces.new((ib[j], ib[i], it[i], it[j]))
+    bm.faces.new((ob[0], ot[0], it[0], ib[0]))
+    bm.faces.new((ib[-1], it[-1], ot[-1], ob[-1]))
+
+def arc(r, n=48, a0=None, a1=None, zig=0.0):
+    a0 = -TH if a0 is None else a0
+    a1 = TH if a1 is None else a1
+    pts = []
+    for i in range(n):
+        p = a0 + (a1 - a0) * i / (n - 1)
+        rr = r + (zig if i % 2 else -zig)
+        pts.append((rr * math.sin(p), CY - rr * math.cos(p)))
+    return pts
+
+def b_beam(bm, p1, p2, r):
+    p1, p2 = Vector(p1), Vector(p2)
+    z = (p2 - p1).normalized()
+    up = Vector((0, 0, 1)) if abs(z.z) < 0.99 else Vector((1, 0, 0))
+    x = z.cross(up).normalized()
+    y = z.cross(x)
+    offs = [x * sx * r + y * sy * r for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    a = [bm.verts.new(p1 + o) for o in offs]
+    b = [bm.verts.new(p2 + o) for o in offs]
+    bm.faces.new(a[::-1]); bm.faces.new(b)
+    for i in range(4):
+        j = (i + 1) % 4
+        bm.faces.new((a[i], a[j], b[j], b[i]))
+
+def b_hip(bm, x0, x1, y0, y1, zb, zt, inset, axis):
+    c00 = bm.verts.new((x0, y0, zb)); c10 = bm.verts.new((x1, y0, zb))
+    c11 = bm.verts.new((x1, y1, zb)); c01 = bm.verts.new((x0, y1, zb))
+    xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+    if axis == 'x':
+        R0 = bm.verts.new((x0 + inset, ym, zt)); R1 = bm.verts.new((x1 - inset, ym, zt))
+        bm.faces.new((c00, c10, R1, R0)); bm.faces.new((c11, c01, R0, R1))
+        bm.faces.new((c01, c00, R0)); bm.faces.new((c10, c11, R1))
+        ridge = ((x0 + inset, ym, zt), (x1 - inset, ym, zt))
+    else:
+        R0 = bm.verts.new((xm, y0 + inset, zt)); R1 = bm.verts.new((xm, y1 - inset, zt))
+        bm.faces.new((c00, c01, R1, R0)); bm.faces.new((c11, c10, R0, R1))
+        bm.faces.new((c10, c00, R0)); bm.faces.new((c01, c11, R1))
+        ridge = ((xm, y0 + inset, zt), (xm, y1 - inset, zt))
+    bm.faces.new((c00, c01, c11, c10))
+    corners = [(x0, y0, zb), (x1, y0, zb), (x1, y1, zb), (x0, y1, zb)]
+    return corners, ridge
+
+def hip_caps(bm, corners, ridge, r=0.10):
+    """Ridge + hip-rafter cap beams for a hip roof."""
+    r0, r1 = ridge
+    b_beam(bm, r0, r1, r)
+    for c in corners:
+        d0 = (Vector(c) - Vector(r0)).length
+        d1 = (Vector(c) - Vector(r1)).length
+        b_beam(bm, c, r0 if d0 < d1 else r1, r)
+
+# =============================================================== BUILD BUILDING
+def build():
+    cream = G("Walls_Cream", M["cream"])
+    brick = G("Brick_Red", M["brick"])
+    green = G("Columns_Green", M["green"])
+    fins = G("Facade_Fins_Red", M["fin"])
+    slab = G("Slabs_Concrete", M["concrete"])
+    fasc = G("Cornice_Fascia", M["fascia"])
+    flat = G("Roof_Flat", M["flat"])
+    dark = G("Windows_Dark", M["dark"])
+    tiles = G("Roof_Tiles", M["tiles"])
+    caps = G("Roof_Caps", M["cap"])
+    cur1 = G("Curtains_L1_Blue", M["curtain1"])
+    cur2 = G("Curtains_L2_Teal", M["curtain2"])
+    glass = G("Glass_Panes", M["glass"])
+    steel = G("Steel_Rails", M["steel"])
+    tank = G("Water_Tanks", M["tank"])
+    ac = G("AC_Units", M["ac"])
+    wood = G("Pavilion_Furniture", M["wood"])
+    door = G("Entrance_Doors", M["door"])
+    plinth = G("Plinth", M["concrete"])
+
+    # ---- plinth
+    b_box(plinth, -HALF_W - 0.8, HALF_W + 0.8, -SAG - 1.2, DEPTH + 0.8, -0.35, 0.0)
+
+    # ---- main cream volume (centre front of top level is the open pavilion)
+    b_box(cream, -HALF_W, HALF_W, 0, DEPTH, 0, 3 * H)                       # floors 0-2
+    b_box(cream, -HALF_W, -5.5, 0, DEPTH, 3 * H, TOP)                       # level 3 left
+    b_box(cream, 5.5, HALF_W, 0, DEPTH, 3 * H, TOP)                         # level 3 right
+    b_box(cream, -5.5, 5.5, 6.0, DEPTH, 3 * H, TOP)                         # level 3 back wall
+
+    # ---- cornice / roof slab with stepped dark moulding
+    for (xa, xb, ya) in ((-HALF_W - 0.9, -5.5, -1.2), (5.5, HALF_W + 0.9, -1.2), (-5.5, 5.5, 0.0)):
+        b_box(fasc, xa, xb, ya, DEPTH + 0.9, TOP, TOP + 0.30)
+        b_box(fasc, xa + 0.15 if xa < 0 else xa, xb - 0.15 if xb > 0 else xb, ya + 0.15, DEPTH + 0.75, TOP + 0.30, TOP + 0.45)
+        b_box(flat, xa + 0.4 if xa < -6 else xa, xb - 0.4 if xb > 6 else xb, ya + 0.4, DEPTH + 0.5, TOP + 0.45, TOP + 0.52)
+    ZB = TOP + 0.52  # base level of the tiled roofs
+
+    # ---- wings: slabs, fins, columns, brick bands, windows
+    for s in (-1, 1):
+        def X(a, b):
+            return (min(s * a, s * b), max(s * a, s * b))
+        for lv in range(NL):
+            z0 = lv * H
+            # red vertical fins with dark backing
+            xa, xb = X(6.2, 9.5)
+            b_box(dark, xa, xb, -0.08, 0.0, z0 + 0.3, z0 + H - 0.35)
+            ax = 6.4
+            while ax < 9.45:
+                fx0, fx1 = X(ax, ax + 0.17)
+                b_box(fins, fx0, fx1, -0.45, -0.06, z0 + 0.25, z0 + H - 0.32)
+                ax += 0.42
+            # brick band + small window under the cream panel
+            xa, xb = X(10.3, 11.7)
+            b_box(brick, xa, xb, -0.10, 0.0, z0 + 0.3, z0 + 1.45)
+            wx0, wx1 = X(10.65, 11.35)
+            b_box(dark, wx0, wx1, -0.16, -0.08, z0 + 0.6, z0 + 1.15)
+            # side-wall windows
+            for yy in (3.0, 7.0, 11.0, 15.0):
+                if s > 0:
+                    b_box(dark, HALF_W, HALF_W + 0.07, yy - 0.5, yy + 0.5, z0 + 1.2, z0 + 2.4)
+                else:
+                    b_box(dark, -HALF_W - 0.07, -HALF_W, yy - 0.5, yy + 0.5, z0 + 1.2, z0 + 2.4)
+        # slabs at each floor level (front balcony + side balcony)
+        for L in range(1, NL):
+            zt = L * H
+            xa, xb = X(5.5, HALF_W + 0.5)
+            b_box(slab, xa, xb, -1.05, 0.0, zt - 0.30, zt)
+            b_box(fasc, xa, xb, -1.12, -1.02, zt - 0.18, zt + 0.12)
+            sa, sb2 = X(HALF_W, HALF_W + 0.8)
+            b_box(slab, sa, sb2, 0.0, DEPTH, zt - 0.30, zt)
+        # tall green columns
+        for a in (10.0, 12.0):
+            cx0, cx1 = X(a - 0.28, a + 0.28)
+            b_box(green, cx0, cx1, -0.5, 0.1, 0.0, TOP)
+
+    # ---- curved central bay ------------------------------------------------
+    # floor slabs (levels 1-3). Level 1 slab is also the entrance canopy.
+    for L in range(1, NL):
+        zt = L * H
+        outer = arc(R + 0.55, 56)
+        inner = [(x, 0.0) for x, _ in outer]
+        b_strip(slab, outer, inner, zt - 0.30, zt)
+        b_strip(fasc, arc(R + 0.62, 56), arc(R + 0.55, 56), zt - 0.14, zt + 0.10)
+
+    # level 1: brick band (sign sits here) + light-blue pleated curtains + glass
+    z1 = H
+    b_strip(brick, arc(R + 0.06, 56), arc(R - 0.5, 56), z1, z1 + 1.25)
+    b_strip(cur1, arc(R - 0.02, 84, zig=0.06), arc(R - 0.5, 84), z1 + 1.25, 2 * H - 0.30)
+    b_strip(glass, arc(R + 0.05, 56), arc(R + 0.03, 56), z1 + 1.25, 2 * H - 0.30)
+    b_strip(cream, arc(R + 0.06, 56), arc(R - 0.5, 56), 2 * H - 0.30, 2 * H)
+    # level 2: brick band + dark teal curtains + glass
+    z2 = 2 * H
+    b_strip(brick, arc(R + 0.06, 56), arc(R - 0.5, 56), z2, z2 + 1.15)
+    b_strip(cur2, arc(R - 0.02, 84, zig=0.06), arc(R - 0.5, 84), z2 + 1.15, 3 * H - 0.30)
+    b_strip(glass, arc(R + 0.05, 56), arc(R + 0.03, 56), z2 + 1.15, 3 * H - 0.30)
+    b_strip(cream, arc(R + 0.06, 56), arc(R - 0.5, 56), 3 * H - 0.30, 3 * H)
+    # level 3: open pavilion - low brick wall, glass balustrade, wavy steel handrail
+    z3 = 3 * H
+    b_strip(brick, arc(R + 0.06, 56), arc(R - 0.30, 56), z3, z3 + 1.15)
+    b_strip(glass, arc(R + 0.01, 56), arc(R - 0.01, 56), z3 + 1.15, z3 + 2.30)
+    rail = arc(R + 0.0, 70)
+    for i in range(len(rail) - 1):
+        za = z3 + 2.32 + 0.07 * math.sin(i * 1.1)
+        zb2 = z3 + 2.32 + 0.07 * math.sin((i + 1) * 1.1)
+        b_beam(steel, (rail[i][0], rail[i][1], za), (rail[i + 1][0], rail[i + 1][1], zb2), 0.03)
+
+    # pavilion canopy (tile roof, sloping up towards the building)
+    cp_outer = arc(R + 0.75, 56, -TH - 0.05, TH + 0.05)
+    xe = cp_outer[-1][0]
+    ye = cp_outer[-1][1]
+    cp_inner = [(x, ye + 1.6) for x, _ in cp_outer]
+    y_front = cp_outer[len(cp_outer) // 2][1]
+    b_strip(tiles, cp_outer, cp_inner, TOP - 0.55, TOP - 0.28, zfun=lambda x, y: 0.30 * (y - y_front))
+    b_strip(fasc, [(x, y - 0.06) for x, y in cp_outer], cp_outer, TOP - 0.62, TOP - 0.24,
+            zfun=lambda x, y: 0.30 * (y - y_front))
+
+    # pavilion furniture (long table + chairs) and ceiling lights
+    b_box(wood, -2.4, 2.4, 1.2, 2.1, z3 + 0.72, z3 + 0.80)
+    for tx in (-2.0, 2.0):
+        b_box(wood, tx - 0.05, tx + 0.05, 1.3, 1.4, z3, z3 + 0.72)
+        b_box(wood, tx - 0.05, tx + 0.05, 1.9, 2.0, z3, z3 + 0.72)
+    for cxp in (-1.8, -0.6, 0.6, 1.8):
+        for cyp in (0.5, 2.8):
+            b_box(wood, cxp - 0.22, cxp + 0.22, cyp - 0.22, cyp + 0.22, z3 + 0.42, z3 + 0.48)
+            b_box(wood, cxp - 0.22, cxp + 0.22, cyp - 0.22 if cyp < 1 else cyp + 0.18,
+                  cyp - 0.18 if cyp < 1 else cyp + 0.22, z3 + 0.42, z3 + 1.0)
+
+    # full-height green pillars at the ends of the curved bay (+ cream plinths)
+    for s in (-1, 1):
+        px = s * (R + 0.10) * math.sin(TH * 0.97)
+        py = CY - (R + 0.10) * math.cos(TH * 0.97)
+        b_box(green, px - 0.37, px + 0.37, py - 0.37, py + 0.37, 0.0, TOP)
+        b_box(cream, px - 0.50, px + 0.50, py - 0.50, py + 0.50, 0.0, 0.45)
+        b_box(cream, px - 0.50, px + 0.50, py - 0.50, py + 0.50, H - 0.75, H - 0.30)
+
+    # entrance: glazed double door + frame, paved porch
+    b_box(plinth, -5.6, 5.6, -SAG - 0.4, 0.0, 0.0, 0.12)
+    b_box(door, -2.6, 2.6, -0.14, -0.04, 0.12, 3.05)
+    b_box(glass, -2.45, 2.45, -0.17, -0.15, 0.25, 2.95)
+    b_box(door, -0.04, 0.04, -0.20, -0.14, 0.25, 2.95)
+    b_box(dark, -5.5, -2.7, -0.08, 0.0, 0.3, 3.0)
+    b_box(dark, 2.7, 5.5, -0.08, 0.0, 0.3, 3.0)
+
+    # ---- roofs ---------------------------------------------------------------
+    # main hip roof
+    x0, x1, y0, y1 = -11.5, 11.5, 3.0, 17.9
+    corners, ridge = b_hip(tiles, x0, x1, y0, y1, ZB, ZB + 4.4, 6.8, 'x')
+    hip_caps(caps, corners, ridge)
+    # eave fascia around main roof
+    t = 0.18
+    b_box(fasc, x0, x1, y0 - t, y0, ZB - 0.05, ZB + 0.22)
+    b_box(fasc, x0, x1, y1, y1 + t, ZB - 0.05, ZB + 0.22)
+    b_box(fasc, x0 - t, x0, y0 - t, y1 + t, ZB - 0.05, ZB + 0.22)
+    b_box(fasc, x1, x1 + t, y0 - t, y1 + t, ZB - 0.05, ZB + 0.22)
+    # smaller front hip (pyramidal) over the centre bay
+    fx0, fx1, fy0, fy1 = -4.9, 4.9, 0.4, 9.0
+    corners2, ridge2 = b_hip(tiles, fx0, fx1, fy0, fy1, ZB, ZB + 3.0, 4.2, 'y')
+    hip_caps(caps, corners2, ridge2)
+    b_box(fasc, fx0, fx1, fy0 - t, fy0, ZB - 0.05, ZB + 0.22)
+    b_box(fasc, fx0 - t, fx0, fy0 - t, fy1, ZB - 0.05, ZB + 0.22)
+    b_box(fasc, fx1, fx1 + t, fy0 - t, fy1, ZB - 0.05, ZB + 0.22)
+    # finials
+    ym_main = (y0 + y1) / 2
+    for (fx, fy, fz) in ((0.0, (ridge2[0][1] + ridge2[1][1]) / 2, ZB + 3.0),
+                         (ridge[0][0], ym_main, ZB + 4.4),
+                         (ridge[1][0], ym_main, ZB + 4.4)):
+        b_beam(caps, (fx, fy, fz), (fx, fy, fz + 0.75), 0.10)
+
+    # ---- roof-top water tanks and AC units -----------------------------------
+    for tx in (-8.3, 8.3):
+        ty = 1.6
+        b_box(plinth, tx - 1.1, tx + 1.1, ty - 1.1, ty + 1.1, ZB, ZB + 0.25)
+        b_cyl(tank, tx, ty, 0.95, ZB + 0.25, ZB + 1.9)
+        for zz in (ZB + 0.7, ZB + 1.2, ZB + 1.7):
+            b_cyl(tank, tx, ty, 0.98, zz, zz + 0.07)
+        b_cyl(tank, tx, ty, 0.80, ZB + 1.9, ZB + 2.05)
+        b_cyl(tank, tx, ty, 0.55, ZB + 2.05, ZB + 2.20)
+        b_cyl(tank, tx, ty, 0.12, ZB + 2.20, ZB + 2.35, 12)
+    for axx in (-6.7, -5.7):
+        b_box(ac, axx - 0.40, axx + 0.40, 1.3, 1.7, ZB + 0.0, ZB + 0.55)
+        b_box(steel, axx - 0.30, axx + 0.30, 1.28, 1.30, ZB + 0.12, ZB + 0.45)
+
+# ----------------------------------------------------------------- 3D signage
+def add_sign():
+    text = "FAKULTAS PSIKOLOGI"
+    wdt = {'A': .75, 'K': .75, 'U': .72, 'L': .60, 'T': .62, 'S': .62, 'P': .66,
+           'I': .30, 'O': .75, 'G': .75, 'F': .60, ' ': .45}
+    size = 0.8
+    gap = 0.10 * size
+    adv = [wdt[c] * size + gap for c in text]
+    total = sum(adv)
+    r = R + 0.14
+    pos = -total / 2
+    zc = H + 0.62
+    for c, a in zip(text, adv):
+        mid = pos + a / 2
+        pos += a
+        if c == ' ':
+            continue
+        phi = mid / r
+        cu = bpy.data.curves.new("txt_" + c, 'FONT')
+        cu.body = c
+        cu.size = size
+        cu.extrude = 0.05
+        cu.align_x = 'CENTER'
+        cu.align_y = 'CENTER'
+        cu.materials.append(M["sign"])
+        ob = bpy.data.objects.new("Sign_" + c, cu)
+        COLL.objects.link(ob)
+        ob.location = (r * math.sin(phi), CY - r * math.cos(phi), zc)
+        ob.rotation_euler = (math.pi / 2, 0.0, phi)
+        try:
+            bpy.ops.object.select_all(action='DESELECT')
+            ob.select_set(True)
+            bpy.context.view_layer.objects.active = ob
+            bpy.ops.object.convert(target='MESH')
+        except Exception:
+            pass
+
+# ----------------------------------------------------------------- finalising
+def finish_groups():
+    for name, (bm, mat) in _groups.items():
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        me = bpy.data.meshes.new(name)
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(mat)
+        ob = bpy.data.objects.new(name, me)
+        COLL.objects.link(ob)
+
+def setup_scene():
+    # neutral ground / backdrop
+    bpy.ops.mesh.primitive_plane_add(size=600, location=(0, 0, -0.36))
+    gp = bpy.context.active_object
+    gp.name = "Neutral_Ground"
+    gp.data.materials.append(M["ground"])
+    for c in gp.users_collection:
+        c.objects.unlink(gp)
+    COLL.objects.link(gp)
+
+    # world
+    w = bpy.data.worlds.new("Neutral_World")
+    w.use_nodes = True
+    bg = w.node_tree.nodes["Background"]
+    bg.inputs["Color"].default_value = (0.42, 0.45, 0.50, 1.0)
+    bg.inputs["Strength"].default_value = 0.55
+    scene.world = w
+
+    # sun
+    sun = bpy.data.lights.new("Sun", 'SUN')
+    sun.energy = 2.4
+    sun.angle = math.radians(3)
+    so = bpy.data.objects.new("Sun", sun)
+    COLL.objects.link(so)
+    d = -Vector((-0.55, -0.65, 0.85))
+    so.rotation_euler = d.to_track_quat('-Z', 'Y').to_euler()
+
+    # camera: elevated three-quarter view (front-left)
+    cam_d = bpy.data.cameras.new("Camera")
+    cam_d.lens = 40
+    cam_d.clip_end = 1000
+    cam = bpy.data.objects.new("Camera", cam_d)
+    COLL.objects.link(cam)
+    cam.location = (-38, -48, 27)
+    tgt = bpy.data.objects.new("Camera_Target", None)
+    tgt.location = (0, 7, 7.5)
+    COLL.objects.link(tgt)
+    con = cam.constraints.new('TRACK_TO')
+    con.target = tgt
+    con.track_axis = 'TRACK_NEGATIVE_Z'
+    con.up_axis = 'UP_Y'
+    scene.camera = cam
+
+    # render settings
+    scene.render.engine = 'CYCLES'
+    scene.cycles.samples = 96
+    scene.cycles.use_denoising = True
+    scene.render.resolution_x = 1920
+    scene.render.resolution_y = 1440
+    scene.render.filepath = os.path.join(OUT_DIR, "fakultas_psikologi_render.png")
+    try:
+        scene.view_settings.view_transform = 'AgX'
+        scene.view_settings.look = 'AgX - Medium High Contrast'
+    except Exception:
+        pass
+
+build()
+finish_groups()
+add_sign()
+setup_scene()
+
+blend_path = os.path.join(OUT_DIR, "fakultas_psikologi.blend")
+try:
+    bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+except Exception as e:
+    print("Could not save .blend:", e)
+if DO_RENDER:
+    bpy.ops.render.render(write_still=True)
+print("Fakultas Psikologi model built.")

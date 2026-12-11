@@ -1,0 +1,6 @@
+{
+  "name": "Peta Kampus 3D Interaktif Universitas Semarang (USM)",
+  "description": "Simulasi peta kampus 3D interaktif Universitas Semarang (USM) dengan Three.js, menampilkan arsitektur utama, Taman Bundar USM, dan navigasi gedung.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
