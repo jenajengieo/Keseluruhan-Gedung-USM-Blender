@@ -9,6 +9,7 @@
   <meta property="og:description" content="Simulasi peta kampus 3D interaktif Universitas Semarang (USM) dengan Three.js, menampilkan arsitektur utama, Taman Bundar USM, dan navigasi gedung." />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/png" href="/assets/usm-logo.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -86,18 +87,18 @@
 
     .brand-crest {
       width: 34px;
-      height: 34px;
-      border-radius: 9px;
-      background: var(--accent-navy);
-      color: #fbbf24;
+      height: 42px;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-family: 'Outfit', sans-serif;
-      font-weight: 700;
-      font-size: 13px;
-      letter-spacing: 0.04em;
       flex-shrink: 0;
+    }
+
+    .brand-crest img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
     }
 
     .brand-text h1 {
@@ -534,7 +535,9 @@
   <!-- Top-left Navigation & Location Selector -->
   <header class="hud-top-left">
     <div class="brand-card">
-      <div class="brand-crest" aria-hidden="true">USM</div>
+      <div class="brand-crest">
+        <img src="/assets/usm-logo.png" alt="Logo Universitas Semarang" />
+      </div>
       <div class="brand-text">
         <h1>Universitas Semarang</h1>
         <p>Peta Kampus 3D Interaktif</p>
@@ -879,6 +882,16 @@
         desc: 'Koperasi kecil persis di depan Gedung Psikologi yang berdampingan langsung dengan area parkir motor keluar kantin serta bangunan gerbang keluar-masuk bertingkat lengkap dengan tangga beton, meja tanda tangan penjaga, galon & papan STNK, serta gerbang geser besi menuju Jl. Malangsari 5.',
         camPos: [-56, 15, -14],
         target: [-68, 3.0, 7]
+      },
+      {
+        id: 'atm-mandiri',
+        groupLabel: 'Gedung & Fasilitas Kampus',
+        code: 'ATM Mandiri',
+        name: 'Gedung ATM Mandiri USM',
+        meta: 'Depan Gedung Parkir & Foodcourt · Galeri ATM Kampus',
+        desc: 'Gedung putih bertingkat dua yang menjadi lokasi Galeri ATM Mandiri Universitas Semarang, berdiri di sisi depan Gedung Parkir & Foodcourt antara Taman Bundar dan jalan poros Menara USM, lengkap dengan fasad putih bersih, jendela pita kaca gelap, kanopi pintu masuk, dan papan nama "ATM MANDIRI".',
+        camPos: [-5, 16, -24],
+        target: [-15.8, 3.5, -11.4]
       },
       {
         id: 'ruko-biru',
@@ -2036,10 +2049,10 @@
         }
       }
 
-      // Tangga baja eksternal zig-zag di fasad depan (z = -1.7)
+      // Tangga baja eksternal zig-zag di fasad depan (menghadap/naik ke kanan, z = -1.7)
       const flights = [
-        [11.4, 0.0, 17.0, FH],
-        [18.4, FH, 24.0, 2 * FH]
+        [21.8, 0.0, 16.2, FH],
+        [14.8, FH, 9.2, 2 * FH]
       ];
       flights.forEach(([x0, y0, x1, y1]) => {
         const dx = x1 - x0, dy = y1 - y0;
@@ -2051,14 +2064,14 @@
         addBox(b, len, 0.06, 0.06, (x0 + x1) / 2, (y0 + y1) / 2 + 1.0, -0.95, BASE_MATS.railingSilver, 0, 0, ang);
         for (let s = 0; s < 10; s++) {
           const t = (s + 0.5) / 10;
-          addBox(b, dx / 9.5, 0.08, 1.5, x0 + dx * t, y0 + dy * t, -1.68, BASE_MATS.concrete);
+          addBox(b, Math.abs(dx) / 9.5, 0.08, 1.5, x0 + dx * t, y0 + dy * t, -1.68, BASE_MATS.concrete);
         }
       });
       // Landings tangga
-      addBox(b, 1.6, 0.25, 2.5, 17.7, FH - 0.12, -1.25, BASE_MATS.frameBrown);
-      addBox(b, 1.5, 0.25, 2.5, 24.6, 2 * FH - 0.12, -1.25, BASE_MATS.frameBrown);
-      addBox(b, 0.2, FH, 0.2, 17.7, FH / 2, -2.3, BASE_MATS.frameBrown);
-      addBox(b, 0.2, 2 * FH, 0.2, 24.8, FH, -2.3, BASE_MATS.frameBrown);
+      addBox(b, 1.6, 0.25, 2.5, 15.5, FH - 0.12, -1.25, BASE_MATS.frameBrown);
+      addBox(b, 1.5, 0.25, 2.5, 8.5, 2 * FH - 0.12, -1.25, BASE_MATS.frameBrown);
+      addBox(b, 0.2, FH, 0.2, 15.5, FH / 2, -2.3, BASE_MATS.frameBrown);
+      addBox(b, 0.2, 2 * FH, 0.2, 8.4, FH, -2.3, BASE_MATS.frameBrown);
 
       // Kisi-kisi kayu miring pada sisi samping kiri (x = -0.55)
       for (let fl = 0; fl < NFL; fl++) {
@@ -2102,7 +2115,7 @@
 
       // Tanaman rambat menjuntai dari tepi dak + palem di planter atas
       addBox(b, X - BLOCK_X, 0.65, 0.75, (X + BLOCK_X) / 2, TOP + 0.32, 0.5, BASE_MATS.concrete);
-      for (let vx = BLOCK_X + 0.4; vx < X - 0.4; vx += 0.7) {
+      for (let vx = BLOCK_X + 0.4; vx < X - 2.4; vx += 0.7) {
         const vLen = 1.1 + ((vx * 17) % 1.9);
         addBox(b, 0.38, vLen, 0.16, vx, TOP - vLen / 2 + 0.1, -0.05, BASE_MATS.vineGreen);
       }
@@ -2114,11 +2127,11 @@
         createPalm(b, px, TOP + 0.65, 0.5, 1.8, 0.95);
       }
 
-      // Menara Signage tinggi di sudut depan ("USM FOOD COURT & PARKING")
-      const tw = 2.6, td = 1.9, th = 19.5;
-      addBox(b, tw, th, td, 1.0, th / 2, -0.95, BASE_MATS.frameBrown);
-      addBox(b, tw + 0.3, 0.5, td + 0.3, 1.0, th + 0.25, -0.95, BASE_MATS.whiteTrim);
-      addBox(b, 1.0, 10.6, 0.08, 0.55, 6.7, -1.92, BASE_MATS.yellowAccent);
+      // Menara Signage tinggi di sudut kiri depan ("USM FOOD COURT & PARKING")
+      const tw = 2.6, td = 1.9, th = 19.5, tx = X - 1.0;
+      addBox(b, tw, th, td, tx, th / 2, -0.95, BASE_MATS.frameBrown);
+      addBox(b, tw + 0.3, 0.5, td + 0.3, tx, th + 0.25, -0.95, BASE_MATS.whiteTrim);
+      addBox(b, 1.0, 10.6, 0.08, tx + 0.45, 6.7, -1.92, BASE_MATS.yellowAccent);
       const fcSignTex = makeSignTexture([
         { text: 'USM', size: 42, weight: 700 },
         { text: 'FOOD COURT', size: 28, weight: 700 },
@@ -2128,10 +2141,10 @@
         new THREE.PlaneGeometry(2.3, 3.6),
         new THREE.MeshStandardMaterial({ map: fcSignTex, roughness: 0.45 })
       );
-      fcSign.position.set(1.0, 14.8, -1.93);
+      fcSign.position.set(tx, 14.8, -1.93);
       fcSign.rotation.y = Math.PI;
       b.add(fcSign);
-      addCyl(b, 0.52, 0.52, 0.08, 1.0, 17.5, -1.93, BASE_MATS.gold, 24, Math.PI / 2, 0, 0);
+      addCyl(b, 0.52, 0.52, 0.08, tx, 17.5, -1.93, BASE_MATS.gold, 24, Math.PI / 2, 0, 0);
 
       g.position.set(-31.0, 0, 7.5);
       registerLocationGroup('foodcourt', g);
@@ -3355,6 +3368,56 @@
       // Area Barat Daya: Klinik USM Jaya (berdampingan dengan Gedung V & Bank Jateng)
       const kl = buildMassingBuilding('klinik', -25.0, 56.5, 11.5, 5.2, 8.5, { floors: 2, roofStyle: 'flat', wallMat: BASE_MATS.whiteTrim });
       addBox(kl, 9.2, 0.75, 0.16, 0, 2.75, 4.28, BASE_MATS.rukoBlue);
+
+      // Gedung Putih / Galeri ATM Mandiri di depan Foodcourt (antara Taman Bundar dan jalan poros Menara USM)
+      const gp = new THREE.Group();
+      const GPW = 6.4, GPD = 9.6, GPH = 6.6;
+      addBox(gp, GPW + 0.7, 0.24, GPD + 0.7, 0, 0.12, 0, BASE_MATS.concrete);
+      addBox(gp, GPW, GPH, GPD, 0, 0.24 + GPH / 2, 0, BASE_MATS.whiteTrim);
+      for (let fl = 0; fl < 2; fl++) {
+        const wy = 0.24 + fl * 3.1 + 1.65;
+        addBox(gp, GPW * 0.82, 1.25, GPD + 0.08, 0, wy, 0, BASE_MATS.glassDark);
+        addBox(gp, GPW + 0.08, 1.25, GPD * 0.84, 0, wy, 0, BASE_MATS.glassDark);
+        addBox(gp, GPW + 0.28, 0.2, GPD + 0.28, 0, 0.24 + (fl + 1) * 3.1, 0, BASE_MATS.whiteTrim);
+      }
+      // Kolom vertikal putih pemisah bay
+      [-GPW / 2 + 0.25, 0, GPW / 2 - 0.25].forEach((cx) => {
+        addBox(gp, 0.28, GPH, 0.16, cx, 0.24 + GPH / 2, GPD / 2 + 0.04, BASE_MATS.whiteTrim);
+        addBox(gp, 0.28, GPH, 0.16, cx, 0.24 + GPH / 2, -GPD / 2 - 0.04, BASE_MATS.whiteTrim);
+      });
+      [-GPD / 2 + 0.4, -1.6, 1.6, GPD / 2 - 0.4].forEach((cz) => {
+        addBox(gp, 0.16, GPH, 0.28, GPW / 2 + 0.04, 0.24 + GPH / 2, cz, BASE_MATS.whiteTrim);
+        addBox(gp, 0.16, GPH, 0.28, -GPW / 2 - 0.04, 0.24 + GPH / 2, cz, BASE_MATS.whiteTrim);
+      });
+      // Atap parapet putih bersih & utilitas atap
+      addBox(gp, GPW + 0.5, 0.45, GPD + 0.5, 0, 0.24 + GPH + 0.22, 0, BASE_MATS.whiteTrim);
+      addBox(gp, GPW - 0.6, 0.18, GPD - 0.6, 0, 0.24 + GPH + 0.36, 0, BASE_MATS.concrete);
+      // Kanopi, aksen biru-emas Bank Mandiri & pintu masuk menghadap jalan depan Foodcourt (+Z)
+      addBox(gp, 3.6, 0.24, 1.4, 0, 3.1, GPD / 2 + 0.7, BASE_MATS.whiteTrim);
+      addBox(gp, 3.62, 0.08, 0.08, 0, 2.98, GPD / 2 + 1.38, BASE_MATS.yellowAccent);
+      addBox(gp, 2.2, 2.4, 0.14, 0, 1.44, GPD / 2 + 0.04, BASE_MATS.glassBlue);
+      const atmSignTex = makeSignTexture(
+        [{ text: 'ATM MANDIRI', size: 50, weight: 700 }],
+        '#003d79',
+        '#ffffff',
+        512,
+        128,
+        '#ffb81c'
+      );
+      const atmSignMat = new THREE.MeshStandardMaterial({ map: atmSignTex, roughness: 0.4 });
+      const atmFrontSign = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 0.85), atmSignMat);
+      atmFrontSign.position.set(0, 3.62, GPD / 2 + 0.16);
+      gp.add(atmFrontSign);
+      const atmBackSign = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 0.85), atmSignMat);
+      atmBackSign.position.set(0, 3.62, -GPD / 2 - 0.16);
+      atmBackSign.rotation.y = Math.PI;
+      gp.add(atmBackSign);
+      const atmSideSign = new THREE.Mesh(new THREE.PlaneGeometry(4.0, 0.95), atmSignMat);
+      atmSideSign.position.set(GPW / 2 + 0.16, 3.62, 0);
+      atmSideSign.rotation.y = Math.PI / 2;
+      gp.add(atmSideSign);
+      gp.position.set(-15.8, 0, -11.4);
+      registerLocationGroup('atm-mandiri', gp);
 
       // Konteks Blok Luar: Ruko Biru
       const rukoGroup = new THREE.Group();
