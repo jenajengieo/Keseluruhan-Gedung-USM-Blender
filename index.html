@@ -593,19 +593,22 @@
     </button>
     <div class="bottom-dock" role="toolbar" aria-label="Navigasi Peta Kampus">
       <div class="dock-group">
-        <button id="btn-tour-prev" class="btn-icon" type="button" title="Lokasi Tur Sebelumnya" aria-label="Lokasi Tur Sebelumnya">&#9664;</button>
-        <button id="btn-tour-play" class="btn-secondary" type="button" title="Putar atau Jeda Tur Kampus">
-          <span id="tour-play-label">Tur Kampus</span>
+        <button id="btn-tour-prev" class="btn-icon" type="button" title="POV NPC Sebelumnya" aria-label="POV NPC Sebelumnya">&#9664;</button>
+        <button id="btn-tour-play" class="btn-secondary" type="button" title="Putar atau Jeda Simulasi POV Jalan Kaki NPC">
+          <span id="tour-play-label">Play POV</span>
         </button>
-        <button id="btn-tour-next" class="btn-icon" type="button" title="Lokasi Tur Berikutnya" aria-label="Lokasi Tur Berikutnya">&#9654;</button>
+        <button id="btn-tour-next" class="btn-icon" type="button" title="POV NPC Berikutnya" aria-label="POV NPC Berikutnya">&#9654;</button>
         <div id="tour-status" class="tour-status">Siap Menjelajah</div>
       </div>
 
       <div class="dock-divider" aria-hidden="true"></div>
 
       <div class="dock-group">
+        <button id="btn-toggle-npc" class="btn-secondary active" type="button" title="Tampilkan atau sembunyikan pejalan kaki di kampus" aria-pressed="true">
+          <span id="npc-toggle-label">NPC Kampus</span>
+        </button>
         <button id="btn-reset-view" class="btn-secondary" type="button">
-          Reset / Zoom Out Kampus
+          Reset / Peta Atas
         </button>
         <button id="btn-download-html" class="btn-secondary" type="button" title="Unduh aplikasi ini sebagai satu file HTML mandiri">
           Unduh HTML
@@ -4257,6 +4260,376 @@
       registerLocationGroup('gedung-r', rGroup);
     }
 
+    // =========================================================================
+    // 12G. SIMULASI PEJALAN KAKI / NPC MAHASISWA BERJALAN DI KAMPUS
+    // =========================================================================
+    const campusNpcs = [];
+    const npcRootGroup = new THREE.Group();
+    npcRootGroup.name = 'NPC_Pejalan_Kaki';
+    let npcEnabled = true;
+
+    function buildCampusNPCs() {
+      const NPC_GEOS = {
+        shadow: new THREE.CircleGeometry(0.32, 12),
+        shoe: new THREE.BoxGeometry(0.15, 0.09, 0.25),
+        leg: new THREE.BoxGeometry(0.14, 0.64, 0.14),
+        torso: new THREE.BoxGeometry(0.42, 0.54, 0.22),
+        collar: new THREE.BoxGeometry(0.24, 0.08, 0.24),
+        arm: new THREE.BoxGeometry(0.11, 0.46, 0.11),
+        hand: new THREE.BoxGeometry(0.10, 0.11, 0.10),
+        head: new THREE.SphereGeometry(0.145, 10, 8),
+        hair: new THREE.SphereGeometry(0.153, 10, 6, 0, Math.PI * 2, 0, Math.PI * 0.58),
+        hijab: new THREE.CylinderGeometry(0.145, 0.205, 0.26, 10),
+        pack: new THREE.BoxGeometry(0.28, 0.34, 0.12)
+      };
+
+      const shadowMat = new THREE.MeshBasicMaterial({
+        color: 0x0f172a,
+        transparent: true,
+        opacity: 0.25,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
+      });
+
+      const shirtMats = [
+        0x153266, // Jas almamater navy USM
+        0xf1f5f9, // Kemeja putih
+        0x881337, // Maroon kampus
+        0x2563eb, // Biru cerah
+        0x2e6f5e, // Hijau botol
+        0xc2410c, // Terakota
+        0x334155, // Abu tua
+        0xd97706  // Kuning mustard
+      ].map((c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.78 }));
+
+      const pantMats = [
+        0x1e293b,
+        0x1d3557,
+        0x44403c,
+        0x0f172a
+      ].map((c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.86 }));
+
+      const skinMats = [0xd6a37f, 0xc68b63, 0xe2b695].map(
+        (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.68 })
+      );
+
+      const hairMats = [0x18181b, 0x292524].map(
+        (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.88 })
+      );
+
+      const hijabMats = [0xe2e8f0, 0x1e3a5f, 0x9f1239, 0x3f6212, 0x92400e].map(
+        (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.75 })
+      );
+
+      const packMats = [0x1e293b, 0x0f2b5b, 0x7c2d12, 0x365314].map(
+        (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.65 })
+      );
+
+      const shoeMats = [0x18181b, 0xe2e8f0].map(
+        (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.52 })
+      );
+
+      function createNpcCharacter(seed) {
+        const root = new THREE.Group();
+        const shirtMat = shirtMats[seed % shirtMats.length];
+        const pantMat = pantMats[(seed * 3 + 1) % pantMats.length];
+        const skinMat = skinMats[(seed * 5) % skinMats.length];
+        const shoeMat = shoeMats[seed % 3 === 0 ? 1 : 0];
+        const hasHijab = seed % 4 === 1;
+        const hasPack = seed % 3 !== 2;
+
+        // Contact shadow disc
+        const sh = new THREE.Mesh(NPC_GEOS.shadow, shadowMat);
+        sh.rotation.x = -Math.PI / 2;
+        sh.position.y = 0.015;
+        root.add(sh);
+
+        // Torso & kerah
+        const body = new THREE.Group();
+        const torso = new THREE.Mesh(NPC_GEOS.torso, shirtMat);
+        torso.position.y = 0.99;
+        body.add(torso);
+
+        const collar = new THREE.Mesh(NPC_GEOS.collar, hasHijab ? hijabMats[seed % hijabMats.length] : skinMat);
+        collar.position.y = 1.28;
+        body.add(collar);
+
+        if (hasPack) {
+          const pack = new THREE.Mesh(NPC_GEOS.pack, packMats[(seed * 2) % packMats.length]);
+          pack.position.set(0, 1.01, -0.17);
+          body.add(pack);
+        }
+
+        // Kepala & rambut / hijab
+        const head = new THREE.Mesh(NPC_GEOS.head, skinMat);
+        head.position.y = 1.44;
+        body.add(head);
+
+        if (hasHijab) {
+          const hMat = hijabMats[seed % hijabMats.length];
+          const hijabCap = new THREE.Mesh(NPC_GEOS.hair, hMat);
+          hijabCap.position.y = 1.455;
+          body.add(hijabCap);
+          const hijabDrape = new THREE.Mesh(NPC_GEOS.hijab, hMat);
+          hijabDrape.position.set(0, 1.35, -0.015);
+          body.add(hijabDrape);
+        } else {
+          const hair = new THREE.Mesh(NPC_GEOS.hair, hairMats[seed % hairMats.length]);
+          hair.position.y = 1.455;
+          body.add(hair);
+        }
+
+        // Kaki kiri & kanan berporos di pinggul (y = 0.72)
+        const makeLeg = (xOff) => {
+          const pivot = new THREE.Group();
+          pivot.position.set(xOff, 0.72, 0);
+          const leg = new THREE.Mesh(NPC_GEOS.leg, pantMat);
+          leg.position.y = -0.32;
+          pivot.add(leg);
+          const shoe = new THREE.Mesh(NPC_GEOS.shoe, shoeMat);
+          shoe.position.set(0, -0.675, 0.045);
+          pivot.add(shoe);
+          body.add(pivot);
+          return pivot;
+        };
+        const leftLeg = makeLeg(-0.105);
+        const rightLeg = makeLeg(0.105);
+
+        // Lengan kiri & kanan berporos di bahu (y = 1.22)
+        const makeArm = (xOff) => {
+          const pivot = new THREE.Group();
+          pivot.position.set(xOff, 1.22, 0);
+          const arm = new THREE.Mesh(NPC_GEOS.arm, shirtMat);
+          arm.position.y = -0.22;
+          pivot.add(arm);
+          const hand = new THREE.Mesh(NPC_GEOS.hand, skinMat);
+          hand.position.y = -0.47;
+          pivot.add(hand);
+          body.add(pivot);
+          return pivot;
+        };
+        const leftArm = makeArm(-0.275);
+        const rightArm = makeArm(0.275);
+
+        const scale = 0.96 + (seed % 5) * 0.025;
+        body.scale.setScalar(scale);
+        root.add(body);
+
+        if (!isSoftwareGl) {
+          root.traverse((c) => {
+            if (c.isMesh && c !== sh) {
+              c.castShadow = true;
+            }
+          });
+        }
+
+        return { root, body, leftLeg, rightLeg, leftArm, rightArm };
+      }
+
+      function buildCirclePoints(cx, cz, radius, steps = 24, reverse = false) {
+        const pts = [];
+        for (let i = 0; i < steps; i++) {
+          const t = (i / steps) * Math.PI * 2 * (reverse ? -1 : 1);
+          pts.push([cx + Math.cos(t) * radius, cz + Math.sin(t) * radius]);
+        }
+        return pts;
+      }
+
+      // Transformasi titik lokal grup Gelora USM (posisi (96.5, 0, -4.5), rotY = roadRotY)
+      const geloraRot = Math.atan2(112, 280);
+      const toGeloraWorld = (lx, lz) => [
+        96.5 + lx * Math.cos(geloraRot) + lz * Math.sin(geloraRot),
+        -4.5 - lx * Math.sin(geloraRot) + lz * Math.cos(geloraRot)
+      ];
+
+      // Rute jalan kaki terverifikasi bebas gedung, pagar, pohon & kendaraan
+      const routes = [
+        // 0. Rute Utama Simulasi POV Jalan Kaki Keliling Kampus (Gerbang -> Menara -> ATM -> Foodcourt -> Taman Bundar -> Psikologi -> GOR Basket -> Gedung V -> Taman Pancasila)
+        {
+          label: 'Tur Utama Kampus',
+          pts: [
+            [14.8, 46.5],
+            [13.2, 34.0],
+            [11.5, 18.2],
+            [-8.4, 18.2],
+            [-8.4, -3.2],
+            [-15.8, -3.2],
+            [-35.0, -3.2],
+            [-35.0, -14.35],
+            [-37.8, -15.1],
+            [-39.9, -17.2],
+            [-40.65, -20.0],
+            [-39.9, -22.8],
+            [-37.8, -24.9],
+            [-35.0, -25.65],
+            [-32.2, -24.9],
+            [-30.1, -22.8],
+            [-29.35, -20.0],
+            [-30.1, -17.2],
+            [-32.2, -15.1],
+            [-35.0, -14.35],
+            [-35.0, -3.2],
+            [-61.5, -3.2],
+            [-80.4, -3.2],
+            [-80.4, 44.5],
+            [-44.0, 44.5],
+            [-23.5, 43.0],
+            [-23.5, 36.4],
+            [-8.4, 36.4],
+            [-8.4, 18.2],
+            [11.5, 18.2],
+            [13.2, 34.0]
+          ],
+          closed: true,
+          y: 0.095,
+          speed: 2.05,
+          startRatio: 0.0
+        },
+        // 1-2. Taman Bundar lingkaran dalam (searah & berlawanan arah jarum jam)
+        { label: 'Taman Bundar (Lingkar Dalam)', pts: buildCirclePoints(-35, -20, 5.45, 24, false), closed: true, y: 0.13, speed: 1.45, startRatio: 0.12 },
+        { label: 'Taman Bundar (Lingkar Luar)', pts: buildCirclePoints(-35, -20, 5.85, 24, true), closed: true, y: 0.13, speed: 1.38, startRatio: 0.62 },
+        // 3-4. Jalur silang Taman Bundar mengikuti cincin jalur paving (radius 5.65m mengelilingi pulau tengah)
+        { label: 'Plaza Taman Bundar (Timur–Barat)', pts: [[-48.5, -20.0], [-40.65, -20.0], [-39.9, -22.8], [-37.8, -24.9], [-35.0, -25.65], [-32.2, -24.9], [-30.1, -22.8], [-29.35, -20.0], [-23.0, -20.0]], closed: false, y: 0.13, speed: 1.52, startRatio: 0.25 },
+        { label: 'Taman Bundar ↔ FTIK', pts: [[-35.0, -33.6], [-35.0, -25.65], [-37.8, -24.9], [-39.9, -22.8], [-40.65, -20.0], [-39.9, -17.2], [-37.8, -15.1], [-35.0, -14.35], [-35.0, -6.2]], closed: false, y: 0.13, speed: 1.46, startRatio: 0.72 },
+        // 5-7. Koridor Plaza Depan Psikologi - Foodcourt - ATM Mandiri - Poros Tengah
+        { label: 'Koridor Psikologi–Foodcourt', pts: [[-68.0, -2.2], [-46.0, -2.2], [-22.0, -2.2], [-10.0, -2.2]], closed: false, y: 0.09, speed: 1.62, startRatio: 0.18 },
+        { label: 'Depan Foodcourt & ATM Mandiri', pts: [[-10.2, -4.0], [-21.0, -4.0], [-44.0, -3.4], [-63.0, -3.4]], closed: false, y: 0.09, speed: 1.48, startRatio: 0.65 },
+        { label: 'ATM Mandiri ↔ Taman Bundar', pts: [[-24.0, -4.3], [-15.8, -4.3], [-9.8, -4.3], [-9.8, -19.5], [-19.5, -19.5]], closed: false, y: 0.09, speed: 1.55, startRatio: 0.4 },
+        // 8-10. Jalan Poros Tengah Utara-Selatan (FTIK / Menara / ATM Mandiri / Taman Pancasila)
+        { label: 'Poros Tengah Menara USM', pts: [[-9.6, -53.0], [-9.6, -28.0], [-9.6, -4.0], [-9.6, 17.5]], closed: false, y: 0.09, speed: 1.68, startRatio: 0.35 },
+        { label: 'Poros Menara → Taman Pancasila', pts: [[-7.2, 37.0], [-7.2, 16.0], [-7.2, -12.0], [-7.2, -38.0]], closed: false, y: 0.09, speed: 1.58, startRatio: 0.55 },
+        { label: 'Depan Taman Pancasila', pts: [[-9.5, 36.4], [-17.5, 36.4], [-23.8, 36.4]], closed: false, y: 0.09, speed: 1.36, startRatio: 0.2 },
+        // 11-13. Jalan Utama Depan Menara USM & Rektorat hingga Timur
+        { label: 'Jalan Utama Menara USM', pts: [[-7.5, 17.6], [12.0, 17.6], [38.0, 17.6], [62.0, 17.6]], closed: false, y: 0.09, speed: 1.72, startRatio: 0.1 },
+        { label: 'Auditorium & Timur Menara', pts: [[74.0, 19.0], [45.0, 19.0], [18.0, 19.0], [-6.5, 19.0]], closed: false, y: 0.09, speed: 1.60, startRatio: 0.78 },
+        { label: 'Menara → Museum USM', pts: [[10.5, 17.8], [32.0, 17.8], [32.0, -1.6], [56.0, -1.6]], closed: false, y: 0.09, speed: 1.54, startRatio: 0.48 },
+        // 14-15. Akses Gerbang Utama <-> Menara & Jalur Masjid / Taman Pancasila
+        { label: 'Gerbang Utama ↔ Menara', pts: [[14.8, 47.0], [13.2, 34.0], [11.8, 19.2]], closed: false, y: 0.09, speed: 1.65, startRatio: 0.3 },
+        { label: 'Masjid → Gerbang Utama', pts: [[-7.8, 35.2], [11.5, 35.2], [13.6, 46.5]], closed: false, y: 0.09, speed: 1.44, startRatio: 0.8 },
+        // 16-17. Kompleks Pelataran Fakultas Hukum (Gedung D, E, G)
+        { label: 'Pelataran Fakultas Hukum', pts: [[24.5, -21.2], [35.0, -21.2], [35.0, -43.0]], closed: false, y: 0.11, speed: 1.45, startRatio: 0.22 },
+        { label: 'Gedung D, E & G Hukum', pts: [[28.8, -44.0], [28.8, -22.5], [40.5, -21.2]], closed: false, y: 0.11, speed: 1.40, startRatio: 0.68 },
+        // 18-19. Jalan Lingkar Timur (Gedung N Ekonomi & Gedung O Pascasarjana)
+        { label: 'Gedung N & O (Ekonomi–Pasca)', pts: [[77.0, -52.0], [77.0, -24.0], [77.0, 12.0]], closed: false, y: 0.09, speed: 1.66, startRatio: 0.15 },
+        { label: 'Jalur Timur Kampus', pts: [[79.2, 14.0], [79.2, -18.0], [79.2, -48.0]], closed: false, y: 0.09, speed: 1.55, startRatio: 0.62 },
+        // 20-21. Jalur Barat Jl. Malangsari 5 (Parkir GOR Basket / Koperasi / Gedung V)
+        { label: 'Jl. Malangsari 5 (GOR Basket)', pts: [[-80.4, -14.0], [-80.4, 16.0], [-80.4, 44.5], [-46.0, 44.5]], closed: false, y: 0.095, speed: 1.64, startRatio: 0.28 },
+        { label: 'Depan Gedung V (FTP) & Klinik', pts: [[-30.0, 45.8], [-58.0, 45.8], [-79.2, 44.8], [-79.2, 8.0]], closed: false, y: 0.095, speed: 1.50, startRatio: 0.74 },
+        // 22. Pelataran Depan Gelora USM & Bus Kampus
+        { label: 'Gelora USM & Bus Kampus', pts: [toGeloraWorld(-9.5, 11.2), toGeloraWorld(0.0, 11.2), toGeloraWorld(9.5, 11.2)], closed: false, y: 0.13, speed: 1.42, startRatio: 0.45 }
+      ];
+
+      routes.forEach((route, idx) => {
+        const pts = route.pts;
+        const segCount = route.closed ? pts.length : pts.length - 1;
+        const segLengths = [];
+        const cumLengths = [0];
+        let totalLen = 0;
+
+        for (let i = 0; i < segCount; i++) {
+          const a = pts[i];
+          const b = pts[(i + 1) % pts.length];
+          const d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          segLengths.push(d);
+          totalLen += d;
+          cumLengths.push(totalLen);
+        }
+
+        const char = createNpcCharacter(idx);
+        const startDist = (route.startRatio || 0) * totalLen;
+
+        // Hitung posisi awal & orientasi
+        let si = 0;
+        while (si < segLengths.length - 1 && startDist > cumLengths[si + 1]) si++;
+        const pA = pts[si];
+        const pB = pts[(si + 1) % pts.length];
+        const t = segLengths[si] > 0.001 ? (startDist - cumLengths[si]) / segLengths[si] : 0;
+        const sx = pA[0] + (pB[0] - pA[0]) * t;
+        const sz = pA[1] + (pB[1] - pA[1]) * t;
+        const initYaw = Math.atan2(pB[0] - pA[0], pB[1] - pA[1]);
+
+        char.root.position.set(sx, route.y, sz);
+        char.root.rotation.y = initYaw;
+        npcRootGroup.add(char.root);
+
+        campusNpcs.push({
+          ...char,
+          label: route.label || `NPC Kampus #${idx + 1}`,
+          pts,
+          closed: route.closed,
+          segLengths,
+          cumLengths,
+          totalLen,
+          y: route.y,
+          speed: route.speed,
+          dist: startDist,
+          dir: 1,
+          yaw: initYaw,
+          phase: idx * 1.37
+        });
+      });
+
+      scene.add(npcRootGroup);
+    }
+
+    function updateCampusNPCs(dt, skipIndex = -1) {
+      if (!npcEnabled || dt <= 0) return;
+      for (let i = 0; i < campusNpcs.length; i++) {
+        if (i === skipIndex) continue;
+        const npc = campusNpcs[i];
+        npc.dist += npc.speed * dt * npc.dir;
+
+        if (npc.closed) {
+          if (npc.dist >= npc.totalLen) npc.dist -= npc.totalLen;
+          else if (npc.dist < 0) npc.dist += npc.totalLen;
+        } else {
+          if (npc.dist >= npc.totalLen) {
+            npc.dist = npc.totalLen - (npc.dist - npc.totalLen);
+            npc.dir = -1;
+          } else if (npc.dist <= 0) {
+            npc.dist = -npc.dist;
+            npc.dir = 1;
+          }
+        }
+
+        let si = 0;
+        const cums = npc.cumLengths;
+        const segs = npc.segLengths;
+        while (si < segs.length - 1 && npc.dist > cums[si + 1]) si++;
+
+        const pA = npc.pts[si];
+        const pB = npc.pts[(si + 1) % npc.pts.length];
+        const segLen = segs[si];
+        const localT = segLen > 0.0001 ? (npc.dist - cums[si]) / segLen : 0;
+
+        const nx = pA[0] + (pB[0] - pA[0]) * localT;
+        const nz = pA[1] + (pB[1] - pA[1]) * localT;
+        npc.root.position.set(nx, npc.y, nz);
+
+        const dx = (pB[0] - pA[0]) * npc.dir;
+        const dz = (pB[1] - pA[1]) * npc.dir;
+        const targetYaw = Math.atan2(dx, dz);
+
+        // Interpolasi arah hadap agar belokan halus
+        let diff = targetYaw - npc.yaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        npc.yaw += diff * Math.min(1, dt * 10);
+        npc.root.rotation.y = npc.yaw;
+
+        // Siklus ayunan kaki, lengan, dan pantulan langkah ringan
+        npc.phase += dt * npc.speed * 4.8;
+        const swing = Math.sin(npc.phase) * 0.62;
+        npc.leftLeg.rotation.x = swing;
+        npc.rightLeg.rotation.x = -swing;
+        npc.leftArm.rotation.x = -swing * 0.72;
+        npc.rightArm.rotation.x = swing * 0.72;
+        npc.body.position.y = Math.abs(Math.cos(npc.phase)) * 0.032;
+      }
+    }
+
     // Bangun seluruh dunia 3D
     buildGroundAndRoads();
     buildGerbangUtama();
@@ -4273,6 +4646,7 @@
     buildMuseumUSM();
     buildGeloraAndPKM();
     buildAllMassingAndContext();
+    buildCampusNPCs();
 
     // Cincin seleksi di tanah untuk menandai gedung aktif
     const selectionRing = new THREE.Mesh(
@@ -4326,10 +4700,124 @@
     const desiredCamPos = new THREE.Vector3().copy(OVERVIEW_VIEW.camPos);
     const desiredTarget = new THREE.Vector3().copy(OVERVIEW_VIEW.target);
 
-    // State Tur Kampus
-    let tourIndex = -1;
-    let tourPlaying = false;
-    let tourTimer = null;
+    // State Simulasi POV Pejalan Kaki NPC
+    let povActive = false;
+    let povPaused = false;
+    let povNpcIndex = 0;
+    let povBlend = 0;
+    let povLookYaw = 0;
+    let povLookPitch = 0.03;
+    let povDragActive = false;
+    let povDragLastX = 0;
+    let povDragLastY = 0;
+    let povLastLabelTime = 0;
+    const povStartCamPos = new THREE.Vector3();
+    const povStartTarget = new THREE.Vector3();
+    const povBlendCamPos = new THREE.Vector3();
+    const povBlendTarget = new THREE.Vector3();
+
+    function getNearestLocationLabel(x, z, fallbackLabel) {
+      let bestLoc = null;
+      let bestDistSq = 30 * 30;
+      for (let i = 0; i < LOCATIONS.length; i++) {
+        const loc = LOCATIONS[i];
+        if (loc.groupLabel === 'Kawasan Sekitar Kampus') continue;
+        const dx = loc.target[0] - x;
+        const dz = loc.target[2] - z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestDistSq) {
+          bestDistSq = d2;
+          bestLoc = loc;
+        }
+      }
+      return bestLoc ? `POV · ${bestLoc.code}` : `POV · ${fallbackLabel}`;
+    }
+
+    function updatePovUiState() {
+      if (!povActive) {
+        tourPlayBtn.classList.remove('active');
+        tourPlayLabel.textContent = 'Play POV';
+        return;
+      }
+      tourPlayBtn.classList.add('active');
+      tourPlayLabel.textContent = povPaused ? 'Lanjut POV' : 'Jeda POV';
+      const npc = campusNpcs[povNpcIndex];
+      if (npc) {
+        tourStatus.textContent = getNearestLocationLabel(npc.root.position.x, npc.root.position.z, npc.label);
+      }
+    }
+
+    function enterNpcPov(index = povNpcIndex) {
+      if (!campusNpcs.length) return;
+      if (!npcEnabled) {
+        npcEnabled = true;
+        npcRootGroup.visible = true;
+        const npcBtn = document.getElementById('btn-toggle-npc');
+        if (npcBtn) {
+          npcBtn.classList.add('active');
+          npcBtn.setAttribute('aria-pressed', 'true');
+        }
+      }
+
+      if (campusNpcs[povNpcIndex]) {
+        campusNpcs[povNpcIndex].root.visible = true;
+      }
+      povNpcIndex = (index + campusNpcs.length) % campusNpcs.length;
+      const npc = campusNpcs[povNpcIndex];
+      npc.root.visible = false;
+
+      if (selectedId) {
+        setGroupHighlight(selectedId, hoveredId === selectedId ? 'hover' : 'none');
+        selectedId = null;
+        updateSelectionRing(null);
+      }
+      infoPanel.classList.remove('visible');
+      selectEl.value = '';
+      tooltip.classList.remove('visible');
+
+      povStartCamPos.copy(camera.position);
+      if (povActive) {
+        camera.getWorldDirection(povStartTarget);
+        povStartTarget.multiplyScalar(12).add(camera.position);
+        povBlend = 0.25;
+      } else {
+        povStartTarget.copy(controls.target);
+        povBlend = 0;
+      }
+
+      povActive = true;
+      povPaused = false;
+      povLookYaw = 0;
+      povLookPitch = 0.03;
+      isTransitioning = false;
+      controls.enabled = false;
+      lastTime = performance.now();
+      updatePovUiState();
+      requestRender();
+    }
+
+    function exitNpcPov(flyToOverview = true) {
+      if (!povActive) return;
+      if (campusNpcs[povNpcIndex]) {
+        campusNpcs[povNpcIndex].root.visible = true;
+      }
+      povActive = false;
+      povPaused = false;
+      povDragActive = false;
+      controls.enabled = true;
+      updatePovUiState();
+
+      if (flyToOverview) {
+        tourStatus.textContent = 'Siap Menjelajah';
+        desiredCamPos.copy(OVERVIEW_VIEW.camPos);
+        desiredTarget.copy(OVERVIEW_VIEW.target);
+        isTransitioning = true;
+      } else {
+        camera.getWorldDirection(povBlendTarget);
+        controls.target.copy(camera.position).addScaledVector(povBlendTarget, 16);
+      }
+      requestRender();
+    }
 
     function setGroupHighlight(id, mode) {
       if (!id) return;
@@ -4372,6 +4860,8 @@
       const loc = locationDataMap.get(id);
       if (!loc) return;
 
+      if (povActive) exitNpcPov(false);
+
       if (selectedId && selectedId !== id) {
         setGroupHighlight(selectedId, hoveredId === selectedId ? 'hover' : 'none');
       }
@@ -4391,17 +4881,12 @@
       infoDesc.textContent = loc.desc;
       infoPanel.classList.add('visible');
       selectEl.value = id;
-
-      if (!fromTour) {
-        const idx = TOUR_IDS.indexOf(id);
-        if (idx !== -1) tourIndex = idx;
-      }
       tourStatus.textContent = loc.code;
       requestRender();
     }
 
     function resetCampusView() {
-      stopTour();
+      exitNpcPov(false);
       if (selectedId) {
         setGroupHighlight(selectedId, hoveredId === selectedId ? 'hover' : 'none');
       }
@@ -4409,7 +4894,6 @@
       updateSelectionRing(null);
       infoPanel.classList.remove('visible');
       selectEl.value = '';
-      tourIndex = -1;
       tourStatus.textContent = 'Siap Menjelajah';
 
       desiredCamPos.copy(OVERVIEW_VIEW.camPos);
@@ -4419,34 +4903,29 @@
     }
 
     function stepTour(dir) {
-      if (tourIndex < 0) tourIndex = dir > 0 ? 0 : TOUR_IDS.length - 1;
-      else tourIndex = (tourIndex + dir + TOUR_IDS.length) % TOUR_IDS.length;
-      const targetId = TOUR_IDS[tourIndex];
-      selectLocation(targetId, true);
+      if (!campusNpcs.length) return;
+      const nextIdx = povActive
+        ? (povNpcIndex + dir + campusNpcs.length) % campusNpcs.length
+        : (dir > 0 ? 0 : campusNpcs.length - 1);
+      enterNpcPov(nextIdx);
     }
 
     function stopTour() {
-      tourPlaying = false;
-      if (tourTimer) {
-        clearInterval(tourTimer);
-        tourTimer = null;
+      if (povActive) {
+        povPaused = true;
+        updatePovUiState();
       }
-      tourPlayBtn.classList.remove('active');
-      tourPlayLabel.textContent = 'Tur Kampus';
     }
 
     function toggleTourPlay() {
-      if (tourPlaying) {
-        stopTour();
-        return;
+      if (!povActive) {
+        enterNpcPov(povNpcIndex);
+      } else {
+        povPaused = !povPaused;
+        lastTime = performance.now();
+        updatePovUiState();
+        requestRender();
       }
-      tourPlaying = true;
-      tourPlayBtn.classList.add('active');
-      tourPlayLabel.textContent = 'Jeda Tur';
-      stepTour(1);
-      tourTimer = setInterval(() => {
-        stepTour(1);
-      }, 5200);
     }
 
     // Sinkronisasi Kompas Utara (U = +X pada denah USM)
@@ -4482,9 +4961,27 @@
     renderer.domElement.addEventListener('pointerdown', (e) => {
       downX = e.clientX;
       downY = e.clientY;
+      if (povActive) {
+        povDragActive = true;
+        povDragLastX = e.clientX;
+        povDragLastY = e.clientY;
+      }
     });
 
     renderer.domElement.addEventListener('pointermove', (e) => {
+      if (povActive && povDragActive) {
+        const dx = e.clientX - povDragLastX;
+        const dy = e.clientY - povDragLastY;
+        povDragLastX = e.clientX;
+        povDragLastY = e.clientY;
+        povLookYaw -= dx * 0.0045;
+        povLookPitch = THREE.MathUtils.clamp(povLookPitch + dy * 0.0035, -0.55, 0.85);
+        renderer.domElement.style.cursor = 'grabbing';
+        tooltip.classList.remove('visible');
+        requestRender();
+        return;
+      }
+
       const now = performance.now();
       if (now - lastHoverTime < 35) {
         if (hoveredId) {
@@ -4521,6 +5018,7 @@
     });
 
     renderer.domElement.addEventListener('pointerleave', () => {
+      povDragActive = false;
       if (hoveredId && hoveredId !== selectedId) {
         setGroupHighlight(hoveredId, 'none');
         requestRender();
@@ -4530,19 +5028,26 @@
     });
 
     renderer.domElement.addEventListener('pointerup', (e) => {
+      povDragActive = false;
       const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
-      if (moved > 6) return; // Abaikan jika pengguna sedang drag OrbitControls
+      if (moved > 6) return; // Abaikan jika pengguna sedang drag kamera
       const hitId = getHitLocationId(e.clientX, e.clientY);
       if (hitId) {
-        stopTour();
         selectLocation(hitId);
+      }
+    });
+
+    renderer.domElement.addEventListener('dblclick', () => {
+      if (povActive) {
+        povLookYaw = 0;
+        povLookPitch = 0.03;
+        requestRender();
       }
     });
 
     // Batalkan transisi otomatis apabila pengguna memutar/geser kamera secara manual
     controls.addEventListener('start', () => {
       isTransitioning = false;
-      stopTour();
     });
 
     controls.addEventListener('change', () => {
@@ -4552,7 +5057,6 @@
 
     // Event Listeners UI
     selectEl.addEventListener('change', (e) => {
-      stopTour();
       if (!e.target.value) {
         resetCampusView();
       } else {
@@ -4568,18 +5072,31 @@
     document.getElementById('btn-reset-view').addEventListener('click', resetCampusView);
 
     document.getElementById('btn-tour-prev').addEventListener('click', () => {
-      stopTour();
       stepTour(-1);
     });
     document.getElementById('btn-tour-next').addEventListener('click', () => {
-      stopTour();
       stepTour(1);
     });
     tourPlayBtn.addEventListener('click', toggleTourPlay);
 
+    const npcToggleBtn = document.getElementById('btn-toggle-npc');
+    if (npcToggleBtn) {
+      npcToggleBtn.addEventListener('click', () => {
+        if (povActive && npcEnabled) {
+          exitNpcPov(true);
+        }
+        npcEnabled = !npcEnabled;
+        npcRootGroup.visible = npcEnabled;
+        npcToggleBtn.classList.toggle('active', npcEnabled);
+        npcToggleBtn.setAttribute('aria-pressed', String(npcEnabled));
+        lastTime = performance.now();
+        requestRender();
+      });
+    }
+
     // Kompas klik: kembalikan ke orientasi denah dengan Utara (U) di kanan
     document.getElementById('compass-btn').addEventListener('click', () => {
-      stopTour();
+      if (povActive) exitNpcPov(false);
       desiredCamPos.set(6, 130, 118);
       desiredTarget.set(6, 0, -6);
       isTransitioning = true;
@@ -4622,9 +5139,14 @@
       const tPlay = cloneDoc.querySelector('#btn-tour-play');
       if (tPlay) tPlay.classList.remove('active');
       const tLabel = cloneDoc.querySelector('#tour-play-label');
-      if (tLabel) tLabel.textContent = 'Tur Kampus';
+      if (tLabel) tLabel.textContent = 'Play POV';
       const cRing = cloneDoc.querySelector('#compass-ring');
       if (cRing) cRing.style.transform = '';
+      const npcBtn = cloneDoc.querySelector('#btn-toggle-npc');
+      if (npcBtn) {
+        npcBtn.classList.add('active');
+        npcBtn.setAttribute('aria-pressed', 'true');
+      }
       const htmlString = '<!DOCTYPE html>\n' + cloneDoc.outerHTML;
       const blob = new Blob([htmlString], { type: 'text/html;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -4673,22 +5195,69 @@
 
       let needsMoreFrames = false;
 
-      if (isTransitioning) {
-        const alpha = 1 - Math.exp(-4.8 * dt);
-        camera.position.lerp(desiredCamPos, alpha);
-        controls.target.lerp(desiredTarget, alpha);
-        if (camera.position.distanceToSquared(desiredCamPos) < 0.04 &&
-            controls.target.distanceToSquared(desiredTarget) < 0.04) {
-          camera.position.copy(desiredCamPos);
-          controls.target.copy(desiredTarget);
-          isTransitioning = false;
-        } else {
-          needsMoreFrames = true;
-        }
+      if (npcEnabled) {
+        updateCampusNPCs(dt, povActive && povPaused ? povNpcIndex : -1);
+        needsMoreFrames = true;
       }
 
-      const dampingMoved = controls.update();
-      if (dampingMoved) needsMoreFrames = true;
+      const targetFov = povActive ? 56 : 45;
+      if (Math.abs(camera.fov - targetFov) > 0.05) {
+        camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-6.5 * dt));
+        camera.updateProjectionMatrix();
+        needsMoreFrames = true;
+      } else if (camera.fov !== targetFov) {
+        camera.fov = targetFov;
+        camera.updateProjectionMatrix();
+      }
+
+      if (povActive && campusNpcs[povNpcIndex]) {
+        const npc = campusNpcs[povNpcIndex];
+        const bob = povPaused ? 0 : Math.abs(Math.cos(npc.phase)) * 0.036;
+        const eyeX = npc.root.position.x;
+        const eyeY = npc.y + 1.62 + bob;
+        const eyeZ = npc.root.position.z;
+        const gazeYaw = npc.yaw + povLookYaw;
+        const cosP = Math.cos(povLookPitch);
+        const lookX = eyeX + Math.sin(gazeYaw) * cosP * 12;
+        const lookY = eyeY + Math.sin(povLookPitch) * 12;
+        const lookZ = eyeZ + Math.cos(gazeYaw) * cosP * 12;
+
+        if (povBlend < 1) {
+          povBlend = Math.min(1, povBlend + dt * 1.18);
+          const k = 1 - Math.pow(1 - povBlend, 3);
+          povBlendCamPos.set(eyeX, eyeY, eyeZ);
+          povBlendTarget.set(lookX, lookY, lookZ);
+          camera.position.lerpVectors(povStartCamPos, povBlendCamPos, k);
+          povBlendTarget.lerpVectors(povStartTarget, povBlendTarget, k);
+          camera.lookAt(povBlendTarget);
+        } else {
+          camera.position.set(eyeX, eyeY, eyeZ);
+          camera.lookAt(lookX, lookY, lookZ);
+        }
+
+        if (now - povLastLabelTime > 360) {
+          povLastLabelTime = now;
+          tourStatus.textContent = getNearestLocationLabel(eyeX, eyeZ, npc.label);
+        }
+        needsMoreFrames = true;
+      } else {
+        if (isTransitioning) {
+          const alpha = 1 - Math.exp(-4.8 * dt);
+          camera.position.lerp(desiredCamPos, alpha);
+          controls.target.lerp(desiredTarget, alpha);
+          if (camera.position.distanceToSquared(desiredCamPos) < 0.04 &&
+              controls.target.distanceToSquared(desiredTarget) < 0.04) {
+            camera.position.copy(desiredCamPos);
+            controls.target.copy(desiredTarget);
+            isTransitioning = false;
+          } else {
+            needsMoreFrames = true;
+          }
+        }
+
+        const dampingMoved = controls.update();
+        if (dampingMoved) needsMoreFrames = true;
+      }
 
       updateCompass();
       renderer.render(scene, camera);
